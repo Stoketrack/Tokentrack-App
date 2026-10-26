@@ -9,6 +9,7 @@ import {
 } from "@/components/ui/chart";
 import { TrendBadge } from "@/components/tokentrack/TrendBadge";
 import { cn } from "@/lib/utils";
+import { PerformanceAnalytics } from "@/components/tokentrack/PerformanceAnalytics";
 import type { EntryRow } from "@/lib/tokentrack/types";
 import {
   bestPerformingPlatform,
@@ -18,6 +19,7 @@ import {
   computePlatformStats,
   bestWeekdayForPlatform,
   computeWeekdayStats,
+  popupTotal,
   earliestDate,
   METRIC_LABELS,
   strongestImprovement,
@@ -109,6 +111,35 @@ function FxWidget() {
     </div>
   );
 }
+
+const labelsFrom = (platforms: { id: string; name: string; displayName?: string | null }[]) =>
+  Object.fromEntries(
+    platforms.map((p) => [p.id, { short: p.displayName?.trim() || p.name, full: p.name }]),
+  );
+
+/**
+ * Content for the top of the earnings graph's pop-up: the date (or week/month)
+ * exactly as before, with the combined total directly beneath it inside the
+ * same box. Exported so it can be tested on its own.
+ */
+export const popupLabel =
+  (metric: MetricKey, granularity: string) =>
+  (value: React.ReactNode, payload: ReadonlyArray<{ value?: unknown; type?: string | undefined }>) => {
+    const total = popupTotal(metric, payload);
+    if (!total) return value;
+    return (
+      <div className="space-y-1.5">
+        <div>{value}</div>
+        <div className="flex items-baseline justify-between gap-4 border-b border-border/50 pb-1.5">
+          <span className="text-[10px] font-semibold uppercase tracking-wider text-muted-foreground">
+            {total.label}
+            {granularity !== "day" ? ` · ${granularity}` : ""}
+          </span>
+          <span className="numeric text-sm font-bold text-foreground">{total.text}</span>
+        </div>
+      </div>
+    );
+  };
 
 const plural = (n: number, word: string) => `${n} ${word}${n === 1 ? "" : "s"}`;
 
@@ -722,7 +753,14 @@ export function Analytics() {
                 fontSize={11}
               />
               <YAxis tickLine={false} axisLine={false} width={48} fontSize={11} />
-              <ChartTooltip content={<ChartTooltipContent indicator="line" />} />
+              <ChartTooltip
+                content={
+                  <ChartTooltipContent
+                    indicator="line"
+                    labelFormatter={popupLabel(metric, granularity)}
+                  />
+                }
+              />
               {selectedIds.map((id) => (
                 <Line
                   key={id}
@@ -790,9 +828,15 @@ export function Analytics() {
         selectedIds={selectedIds}
         start={start}
         end={end}
-        platformLabels={Object.fromEntries(
-          platforms.map((p) => [p.id, { short: p.displayName?.trim() || p.name, full: p.name }]),
-        )}
+        platformLabels={labelsFrom(platforms)}
+      />
+
+      <PerformanceAnalytics
+        rows={rows}
+        selectedIds={selectedIds}
+        start={start}
+        end={end}
+        platformLabels={labelsFrom(platforms)}
       />
 
       <div className="overflow-x-auto rounded-lg border border-border bg-panel">

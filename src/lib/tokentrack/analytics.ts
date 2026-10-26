@@ -1,5 +1,5 @@
 import type { DerivedRow, EntryRow } from "./types";
-import { deriveRow } from "./store";
+import { deriveRow, durationMinutes, fmtUsd, normalizeHHmm } from "./store";
 
 export type MetricKey = "usd" | "tokens" | "usdPerHour" | "tokensPerHour" | "followers" | "hours";
 
@@ -575,4 +575,330 @@ export function bestWeekdayForPlatform(
     avgUsd: top.p.avgUsd ?? 0,
     dayCount: top.p.dayCount,
   };
+}
+
+// ── Session-level performance analysis ─────────────────────
+//
+// Everything below is read-only analysis over existing entries. Nothing here
+// changes, hides or re-values a record: flagged "exceptional" sessions stay
+// in every actual total, and are only separated out for the *typical* view.
+
+export const BAND_NAMES = ["Morning", "Lunchtime", "Afternoon", "Evening/night"] as const;
+export type BandName = (typeof BAND_NAMES)[number];
+
+/**
+ * When each time-of-day band begins, in minutes after midnight. The last
+ * band (Evening/night) runs on through midnight until Morning starts again.
+ * Defaults: Morning 05:00, Lunchtime 11:00, Afternoon 14:00, Evening/night 18:00.
+ */
+export const DEFAULT_BAND_STARTS: readonly [number, number, number, number] = [300, 660, 840, 1080];
+
+/** True when four band starts are strictly increasing and within one day. */
+export function validBandStarts(starts: readonly number[]): boolean {
+  if (starts.length !== 4) return false;
+  for (let i = 0; i < 4; i++) {
+    const v = starts[i] as number;
+    if (!Number.isFinite(v) || v < 0 || v >= 1440) return false;
+    if (i > 0 && v <= (starts[i - 1] as number)) return false;
+  }
+  return true;
+}
+
+/** Minutes after midnight of a stored start time ("2200" or legacy "22:00"), or null. */
+export function startMinutes(time?: string | null): number | null {
+  if (!time) return null;
+  const n = normalizeHHmm(time);
+  if (!n) return null;
+  return Number(n.slice(0, 2)) * 60 + Number(n.slice(2));
+}
+
+/** Which band a session START falls in — the same start-time rule the app already uses for time of day. */
+export function classifyBand(startMin: number | null, starts: readonly number[]): BandName | null {
+  if (startMin === null) return null;
+  const [s0, s1, s2, s3] = starts as readonly [number, number, number, number];
+  if (startMin >= s3 || startMin < s0) return "Evening/night";
+  if (startMin >= s2) return "Afternoon";
+  if (startMin >= s1) return "Lunchtime";
+  return "Morning";
+}
+
+export interface PerfSession {
+  id: string;
+  date: string;
+  /** 0 = Monday … 6 = Sunday, from the entry's own date (a session stays on its start date). */
+  weekday: number;
+  platformId: string;
+  usd: number;
+  /** Duration in minutes; null when the entry has no usable start/end time (e.g. an adjustment). */
+  minutes: number | null;
+  band: BandName | null;
+  /** USD per hour for this session; null when it has no duration. */
+  perHour: number | null;
+  note: string;
+}
+
+/** One PerfSession per entry in range for the selected platforms. */
+export function buildSessions(
+  rows: EntryRow[],
+  platformIds: string[],
+  start: string,
+  end: string,
+  bandStarts: readonly number[] = DEFAULT_BAND_STARTS,
+): PerfSession[] {
+  const ids = new Set(platformIds);
+  const out: PerfSession[] = [];
+  for (const row of rows) {
+    if (!ids.has(row.platformId) || row.date < start || row.date > end) continue;
+    const weekday = weekdayIndex(row.date);
+    if (weekday === null) continue;
+    const d = deriveRow(row);
+    // Real recorded times win; a legacy manual duration is the only fallback.
+    const timed = durationMinutes(row.startTime, row.endTime);
+    const minutes = timed !== null && timed > 0 ? timed : row.minutes && row.minutes > 0 ? row.minutes : null;
+    out.push({
+      id: row.id,
+      date: row.date,
+      weekday,
+      platformId: row.platformId,
+      usd: d.usdValue,
+      minutes,
+      band: classifyBand(startMinutes(row.startTime), bandStarts),
+      perHour: minutes ? d.usdValue / (minutes / 60) : null,
+      note: row.note ?? "",
+    });
+  }
+  return out;
+}
+
+// -- small, exact statistics helpers --
+
+export function median(values: number[]): number | null {
+  if (values.length === 0) return null;
+  const v = [...values].sort((a, b) => a - b);
+  const mid = Math.floor(v.length / 2);
+  return v.length % 2 ? (v[mid] as number) : ((v[mid - 1] as number) + (v[mid] as number)) / 2;
+}
+
+/** Linear-interpolated quantile (q in 0..1), the same convention as most spreadsheets. */
+export function quantile(values: number[], q: number): number | null {
+  if (values.length === 0) return null;
+  const v = [...values].sort((a, b) => a - b);
+  const pos = (v.length - 1) * q;
+  const lo = Math.floor(pos);
+  const hi = Math.ceil(pos);
+  return (v[lo] as number) + ((v[hi] as number) - (v[lo] as number)) * (pos - lo);
+}
+
+// -- exceptional-session detection --
+
+/** A session needs at least this many timed peers before anything is called exceptional. */
+export const EXCEPTIONAL_MIN_SESSIONS = 8;
+/** Modified z-score cut-off (Iglewicz & Hoaglin's standard 3.5). */
+export const EXCEPTIONAL_Z = 3.5;
+
+export interface ExceptionalResult {
+  ids: Set<string>;
+  median: number | null;
+  mad: number | null;
+  /** Sessions earning MORE than this are flagged; null when nothing can be flagged. */
+  threshold: number | null;
+  /** How many timed sessions the baseline was measured over. */
+  sessionCount: number;
+  /** False when there are too few sessions to flag anything responsibly. */
+  reliable: boolean;
+  /** Plain-English explanation of the rule actually applied. */
+  rule: string;
+}
+
+/**
+ * Flags unusually LARGE sessions using the median and the median absolute
+ * deviation (MAD) — measures a single huge tip can't drag around the way it
+ * drags an average. A session is flagged when its modified z-score exceeds
+ * 3.5, i.e. when it earns more than  median + 3.5 × MAD ÷ 0.6745.
+ * (If sessions are so uniform that MAD is zero, the interquartile range is
+ * used instead: Q3 + 3 × IQR.) Only sessions with a recorded duration form
+ * the baseline; flagging never changes any stored or summed value.
+ */
+export function detectExceptional(sessions: PerfSession[]): ExceptionalResult {
+  const timed = sessions.filter((x) => x.minutes !== null);
+  const values = timed.map((x) => x.usd);
+  const med = median(values);
+  const empty = (rule: string, mad: number | null): ExceptionalResult => ({
+    ids: new Set(),
+    median: med,
+    mad,
+    threshold: null,
+    sessionCount: timed.length,
+    reliable: false,
+    rule,
+  });
+  if (timed.length < EXCEPTIONAL_MIN_SESSIONS || med === null) {
+    return empty(
+      `Needs at least ${EXCEPTIONAL_MIN_SESSIONS} timed sessions to flag anything reliably; ${timed.length} in this selection.`,
+      null,
+    );
+  }
+  const mad = median(values.map((v) => Math.abs(v - med))) ?? 0;
+  let threshold: number | null = null;
+  let rule: string;
+  if (mad > 0) {
+    threshold = med + (EXCEPTIONAL_Z * mad) / 0.6745;
+    rule = `Flagged when a session earns more than the median + ${EXCEPTIONAL_Z} × MAD ÷ 0.6745 (a robust "far above normal" test that one big tip can't skew).`;
+  } else {
+    const q1 = quantile(values, 0.25) ?? 0;
+    const q3 = quantile(values, 0.75) ?? 0;
+    if (q3 - q1 > 0) {
+      threshold = q3 + 3 * (q3 - q1);
+      rule = "Sessions are very uniform, so flagged when above Q3 + 3 × the interquartile range.";
+    } else {
+      return empty("Sessions are identical in value, so nothing stands out.", mad);
+    }
+  }
+  const ids = new Set(timed.filter((x) => x.usd > (threshold as number)).map((x) => x.id));
+  return { ids, median: med, mad, threshold, sessionCount: timed.length, reliable: true, rule };
+}
+
+// -- grouping --
+
+export type Reliability = "none" | "very low" | "low" | "fair" | "reasonable";
+
+export function reliabilityFor(sessionCount: number): Reliability {
+  if (sessionCount === 0) return "none";
+  if (sessionCount < 5) return "very low";
+  if (sessionCount < 10) return "low";
+  if (sessionCount < 20) return "fair";
+  return "reasonable";
+}
+
+export interface GroupStat {
+  key: string;
+  label: string;
+  /** Every entry, timed or not. Actual totals always use all of them. */
+  entries: number;
+  /** Entries with a recorded duration — the ones per-session and per-hour figures are built from. */
+  sessions: number;
+  untimed: number;
+  /** Distinct dates with at least one entry. */
+  days: number;
+  totalUsd: number;
+  avgPerDay: number | null;
+  medianPerDay: number | null;
+  avgPerSession: number | null;
+  medianPerSession: number | null;
+  q1PerSession: number | null;
+  q3PerSession: number | null;
+  hours: number;
+  /** Timed earnings ÷ timed hours (actual, includes exceptional sessions). */
+  usdPerHour: number | null;
+  /** Median of the individual sessions' hourly rates — robust to one huge session. */
+  typicalPerHour: number | null;
+  exceptionalSessions: number;
+  exceptionalUsd: number;
+  /** Distinct dates the flagged sessions fall on: one = a one-off event, several = a repeating pattern. */
+  exceptionalDates: number;
+  /** Average per session if flagged sessions are set aside (a lens only — nothing is removed). */
+  avgPerSessionTypical: number | null;
+  reliability: Reliability;
+}
+
+export function groupSessions(
+  sessions: PerfSession[],
+  keyOf: (s: PerfSession) => string | null,
+  labels: readonly string[],
+  exceptionalIds: Set<string>,
+): GroupStat[] {
+  return labels.map((label, i) => {
+    const key = String(i);
+    const mine = sessions.filter((s) => keyOf(s) === key);
+    const timed = mine.filter((s) => s.minutes !== null);
+    const dayTotals = new Map<string, number>();
+    for (const s of mine) dayTotals.set(s.date, (dayTotals.get(s.date) ?? 0) + s.usd);
+    const dayVals = [...dayTotals.values()];
+    const totalUsd = mine.reduce((a, s) => a + s.usd, 0);
+    const timedUsd = timed.reduce((a, s) => a + s.usd, 0);
+    const minutes = timed.reduce((a, s) => a + (s.minutes ?? 0), 0);
+    const flagged = timed.filter((s) => exceptionalIds.has(s.id));
+    const typicalTimed = timed.filter((s) => !exceptionalIds.has(s.id));
+    const per = timed.map((s) => s.usd);
+    return {
+      key,
+      label,
+      entries: mine.length,
+      sessions: timed.length,
+      untimed: mine.length - timed.length,
+      days: dayTotals.size,
+      totalUsd: round2(totalUsd),
+      avgPerDay: dayVals.length ? round2(totalUsd / dayVals.length) : null,
+      medianPerDay: dayVals.length ? round2(median(dayVals) as number) : null,
+      avgPerSession: timed.length ? round2(timedUsd / timed.length) : null,
+      medianPerSession: timed.length ? round2(median(per) as number) : null,
+      q1PerSession: timed.length ? round2(quantile(per, 0.25) as number) : null,
+      q3PerSession: timed.length ? round2(quantile(per, 0.75) as number) : null,
+      hours: round2(minutes / 60),
+      usdPerHour: minutes > 0 ? round2(timedUsd / (minutes / 60)) : null,
+      typicalPerHour: timed.length
+        ? round2(median(timed.map((s) => s.perHour as number)) as number)
+        : null,
+      exceptionalSessions: flagged.length,
+      exceptionalUsd: round2(flagged.reduce((a, s) => a + s.usd, 0)),
+      exceptionalDates: new Set(flagged.map((s) => s.date)).size,
+      avgPerSessionTypical: typicalTimed.length
+        ? round2(typicalTimed.reduce((a, s) => a + s.usd, 0) / typicalTimed.length)
+        : null,
+      reliability: reliabilityFor(timed.length),
+    };
+  });
+}
+
+/** Minimum streaming days a group needs before it can be ranked best/worst on typical earnings. */
+export const RANKING_MIN_DAYS = 3;
+
+/**
+ * Best and worst groups by TYPICAL earnings per day (the median of daily
+ * totals), never by a total or a single big day. Only groups with at least
+ * RANKING_MIN_DAYS days compete, and at least two must qualify.
+ */
+export function rankByTypical(stats: GroupStat[]): { best: GroupStat; worst: GroupStat } | null {
+  const q = stats.filter((g) => g.days >= RANKING_MIN_DAYS && g.medianPerDay !== null);
+  if (q.length < 2) return null;
+  const best = q.reduce((a, b) => ((b.medianPerDay as number) > (a.medianPerDay as number) ? b : a));
+  const worst = q.reduce((a, b) => ((b.medianPerDay as number) < (a.medianPerDay as number) ? b : a));
+  return best.key === worst.key ? null : { best, worst };
+}
+
+// ── Graph pop-up total ─────────────────────────────────────
+
+const POPUP_TOTAL_LABELS: Partial<Record<MetricKey, string>> = {
+  usd: "Total earned",
+  tokens: "Total tokens",
+  hours: "Total hours",
+  followers: "Total followers",
+};
+
+/**
+ * The combined figure shown inside the earnings graph's hover/tap pop-up: the
+ * plain sum of the per-platform figures the pop-up is listing for that point.
+ *
+ * It adds up exactly what the pop-up already shows — each platform's value
+ * for the bucket, taken from the same series the lines are drawn from — so
+ * it can never include a payout (payouts aren't in that data) and can't
+ * double count (each platform appears once per point).
+ *
+ * Returns null where a total wouldn't mean anything:
+ *  - per-hour rates can't be added across platforms;
+ *  - with fewer than two platforms there's nothing to add up.
+ */
+export function popupTotal(
+  metric: MetricKey,
+  payload: ReadonlyArray<{ value?: unknown; type?: string | undefined }> | undefined,
+): { label: string; text: string; value: number } | null {
+  const label = POPUP_TOTAL_LABELS[metric];
+  if (!label) return null;
+  const items = (payload ?? []).filter((x) => x.type !== "none");
+  if (items.length < 2) return null;
+  const value = round2(
+    items.reduce((sum, x) => sum + (typeof x.value === "number" && Number.isFinite(x.value) ? x.value : 0), 0),
+  );
+  const text = metric === "usd" ? fmtUsd(value) : metric === "hours" ? `${value.toLocaleString()} h` : value.toLocaleString();
+  return { label, text, value };
 }
