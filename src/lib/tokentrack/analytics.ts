@@ -902,3 +902,131 @@ export function popupTotal(
   const text = metric === "usd" ? fmtUsd(value) : metric === "hours" ? `${value.toLocaleString()} h` : value.toLocaleString();
   return { label, text, value };
 }
+
+// ── Date detail: pop-up extras and the session list ────────
+
+const MONTH_NAMES = [
+  "January", "February", "March", "April", "May", "June",
+  "July", "August", "September", "October", "November", "December",
+] as const;
+
+/** What the graph pop-up shows for one bucket (day, week or month) beyond the per-platform earnings. */
+export interface BucketMeta {
+  /** Every entry in the bucket, timed or not. */
+  entries: number;
+  /** Entries with a recorded duration. */
+  sessions: number;
+  /** Their combined duration. */
+  minutes: number;
+  /** Sum of the token figures that were actually recorded; null when none were. */
+  tokens: number | null;
+  /** True when some entries earned money but have no token figure, so the token total is incomplete. */
+  tokensPartial: boolean;
+  /** True when part of the token total is an estimate (platforms entered by USD, where tokens are derived). */
+  tokensApprox: boolean;
+}
+
+/** Duration of an entry in minutes: real start/end times first, a legacy manual duration only as a fallback. */
+function entryMinutes(row: EntryRow): number | null {
+  const timed = durationMinutes(row.startTime, row.endTime);
+  if (timed !== null && timed > 0) return timed;
+  return row.minutes && row.minutes > 0 ? row.minutes : null;
+}
+
+/**
+ * Per-bucket session count, duration and tokens for the same selection and
+ * range the graph is drawn from. Read-only: it adds nothing to any earnings
+ * figure and uses the same bucket keys as buildTimeSeries.
+ *
+ * `usdPrimaryIds` are the platforms entered by USD, whose token figures are
+ * derived estimates rather than platform-reported counts.
+ */
+export function computeBucketMeta(
+  rows: EntryRow[],
+  platformIds: string[],
+  start: string,
+  end: string,
+  granularity: BucketGranularity,
+  usdPrimaryIds: ReadonlySet<string> = new Set(),
+): Map<string, BucketMeta> {
+  const ids = new Set(platformIds);
+  const out = new Map<string, BucketMeta>();
+  for (const row of rows) {
+    if (!ids.has(row.platformId) || row.date < start || row.date > end) continue;
+    const key = bucketKeyFor(row.date, granularity);
+    const m = out.get(key) ?? {
+      entries: 0, sessions: 0, minutes: 0, tokens: null, tokensPartial: false, tokensApprox: false,
+    };
+    m.entries += 1;
+    const mins = entryMinutes(row);
+    if (mins !== null) {
+      m.sessions += 1;
+      m.minutes += mins;
+    }
+    if (row.tokens !== null && row.tokens !== undefined) {
+      m.tokens = (m.tokens ?? 0) + row.tokens;
+      if (usdPrimaryIds.has(row.platformId)) m.tokensApprox = true;
+    } else if (deriveRow(row).usdValue !== 0) {
+      m.tokensPartial = true;
+    }
+    out.set(key, m);
+  }
+  for (const m of out.values()) if (m.tokens !== null) m.tokens = round2(m.tokens);
+  return out;
+}
+
+/** The entries behind one bucket of the graph, oldest first — what the session list shows. */
+export function entriesInBucket(
+  rows: EntryRow[],
+  platformIds: string[],
+  bucket: string,
+  granularity: BucketGranularity,
+): EntryRow[] {
+  const ids = new Set(platformIds);
+  return rows
+    .filter((r) => ids.has(r.platformId) && bucketKeyFor(r.date, granularity) === bucket)
+    .sort((a, b) => {
+      if (a.date !== b.date) return a.date < b.date ? -1 : 1;
+      const sa = normalizeHHmm(a.startTime ?? "") || "9999";
+      const sb = normalizeHHmm(b.startTime ?? "") || "9999";
+      if (sa !== sb) return sa < sb ? -1 : 1;
+      return a.createdAt < b.createdAt ? -1 : 1;
+    });
+}
+
+/** Full, unambiguous heading for a bucket: weekday + full date for a day. */
+export function bucketHeading(
+  bucket: string,
+  granularity: BucketGranularity,
+): { weekday: string | null; title: string } {
+  if (granularity === "month") {
+    const [y, m] = bucket.split("-");
+    return { weekday: null, title: `${MONTH_NAMES[Number(m) - 1] ?? bucket} ${y}` };
+  }
+  const idx = weekdayIndex(bucket);
+  const d = new Date(bucket);
+  if (idx === null || Number.isNaN(d.getTime())) return { weekday: null, title: bucket };
+  const full = `${d.getUTCDate()} ${MONTH_NAMES[d.getUTCMonth()]} ${d.getUTCFullYear()}`;
+  return granularity === "week"
+    ? { weekday: null, title: `Week of ${WEEKDAY_NAMES[idx]} ${full}` }
+    : { weekday: WEEKDAY_NAMES[idx] ?? null, title: full };
+}
+
+/**
+ * Which graph point a click/tap landed on. The chart reports the position as
+ * an index (or, failing that, the label); anything out of range returns null
+ * so a click on empty space never selects a wrong date.
+ */
+export function pointIndexFromClick(
+  state: unknown,
+  labels: readonly string[],
+): number | null {
+  const s = state as { activeTooltipIndex?: unknown; activeLabel?: unknown } | null | undefined;
+  const i = s?.activeTooltipIndex;
+  if (typeof i === "number" && Number.isInteger(i) && i >= 0 && i < labels.length) return i;
+  if (typeof s?.activeLabel === "string") {
+    const j = labels.indexOf(s.activeLabel);
+    if (j >= 0) return j;
+  }
+  return null;
+}

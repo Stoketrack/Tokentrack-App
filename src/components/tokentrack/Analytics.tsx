@@ -1,5 +1,6 @@
 import { useMemo, useState } from "react";
-import { CartesianGrid, Line, LineChart, XAxis, YAxis } from "recharts";
+import {
+  ReferenceLine, CartesianGrid, Line, LineChart, XAxis, YAxis } from "recharts";
 import { ArrowDown, ArrowUp, Minus, TrendingUp } from "lucide-react";
 import {
   ChartContainer,
@@ -10,6 +11,7 @@ import {
 import { TrendBadge } from "@/components/tokentrack/TrendBadge";
 import { cn } from "@/lib/utils";
 import { PerformanceAnalytics } from "@/components/tokentrack/PerformanceAnalytics";
+import { DayDetail } from "@/components/tokentrack/DayDetail";
 import type { EntryRow } from "@/lib/tokentrack/types";
 import {
   bestPerformingPlatform,
@@ -18,6 +20,12 @@ import {
   computePlatformMovement,
   computePlatformStats,
   bestWeekdayForPlatform,
+  bucketHeading,
+  computeBucketMeta,
+  entriesInBucket,
+  pointIndexFromClick,
+  type BucketGranularity,
+  type BucketMeta,
   computeWeekdayStats,
   popupTotal,
   earliestDate,
@@ -117,19 +125,45 @@ const labelsFrom = (platforms: { id: string; name: string; displayName?: string 
     platforms.map((p) => [p.id, { short: p.displayName?.trim() || p.name, full: p.name }]),
   );
 
+const popupDuration = (minutes: number) => {
+  const h = Math.floor(minutes / 60);
+  const m = Math.round(minutes % 60);
+  return h > 0 ? `${h}h ${String(m).padStart(2, "0")}m` : `${m}m`;
+};
+
+type PopupItem = { value?: unknown; type?: string | undefined; payload?: unknown };
+
 /**
- * Content for the top of the earnings graph's pop-up: the date (or week/month)
- * exactly as before, with the combined total directly beneath it inside the
- * same box. Exported so it can be tested on its own.
+ * Content for the top of the earnings graph's pop-up, all inside the same box:
+ * the weekday and full date, the combined total, then how many sessions and how
+ * long was streamed, and the tokens recorded. The per-platform rows underneath
+ * are untouched. Exported so it can be tested on its own.
  */
 export const popupLabel =
   (metric: MetricKey, granularity: string) =>
-  (value: React.ReactNode, payload: ReadonlyArray<{ value?: unknown; type?: string | undefined }>) => {
+  (value: React.ReactNode, payload: ReadonlyArray<PopupItem>) => {
+    const row = payload?.[0]?.payload as { __bucket?: string; __meta?: BucketMeta } | undefined;
+    const heading = row?.__bucket ? bucketHeading(row.__bucket, granularity as BucketGranularity) : null;
+    const meta = row?.__meta;
     const total = popupTotal(metric, payload);
-    if (!total) return value;
+    // With a single platform the shared tooltip nests this label inside that
+    // platform's row, so keep it to one compact line there.
+    if (!total) {
+      if (!heading) return value;
+      return `${heading.weekday ? `${heading.weekday} ` : ""}${heading.title}`;
+    }
     return (
       <div className="space-y-1.5">
-        <div>{value}</div>
+        {heading ? (
+          <div>
+            {heading.weekday && (
+              <span className="mr-1.5 text-[11px] font-bold uppercase tracking-wider">{heading.weekday}</span>
+            )}
+            <span>{heading.title}</span>
+          </div>
+        ) : (
+          <div>{value}</div>
+        )}
         <div className="flex items-baseline justify-between gap-4 border-b border-border/50 pb-1.5">
           <span className="text-[10px] font-semibold uppercase tracking-wider text-muted-foreground">
             {total.label}
@@ -137,6 +171,23 @@ export const popupLabel =
           </span>
           <span className="numeric text-sm font-bold text-foreground">{total.text}</span>
         </div>
+        {meta && (
+          <div className="space-y-0.5 text-[11px] font-normal text-muted-foreground">
+            <div>
+              {meta.sessions > 0
+                ? `${meta.sessions} ${meta.sessions === 1 ? "session" : "sessions"} · ${popupDuration(meta.minutes)} streamed`
+                : "No timed session recorded"}
+              {meta.entries > meta.sessions && meta.sessions > 0 ? ` · +${meta.entries - meta.sessions} untimed` : ""}
+            </div>
+            {meta.tokens !== null && (
+              <div>
+                Tokens {meta.tokensApprox ? "≈ " : ""}
+                {fmtNum(meta.tokens)}
+                {meta.tokensPartial ? " (partial — some entries have no token figure)" : ""}
+              </div>
+            )}
+          </div>
+        )}
       </div>
     );
   };
@@ -532,10 +583,29 @@ export function Analytics() {
     [rows, selectedIds, metric, start, end],
   );
 
-  const chartData = useMemo(
-    () => seriesPoints.map((p) => ({ label: p.label, ...p.values })),
-    [seriesPoints],
+  // Platforms entered by USD: their token figures are estimates, so the pop-up marks them "≈".
+  const usdPrimaryIds = useMemo(
+    () => new Set(platforms.filter((p) => p.inputMode === "usd").map((p) => p.id)),
+    [platforms],
   );
+  const bucketMeta = useMemo(
+    () => computeBucketMeta(rows, selectedIds, start, end, granularity, usdPrimaryIds),
+    [rows, selectedIds, start, end, granularity, usdPrimaryIds],
+  );
+  // __bucket / __meta ride along on each point for the pop-up; only the platform keys are drawn.
+  const chartData = useMemo(
+    () =>
+      seriesPoints.map((p) => ({
+        label: p.label,
+        ...p.values,
+        __bucket: p.bucket,
+        __meta: bucketMeta.get(p.bucket),
+      })),
+    [seriesPoints, bucketMeta],
+  );
+  const [selectedBucket, setSelectedBucket] = useState<string | null>(null);
+  const selIndex = selectedBucket ? seriesPoints.findIndex((p) => p.bucket === selectedBucket) : -1;
+  const selPoint = selIndex >= 0 ? seriesPoints[selIndex] : undefined;
 
   // A trailing moving average across all selected platforms combined, for
   // the growth-trend chart below. This answers "is the amount coming in
@@ -743,7 +813,16 @@ export function Analytics() {
           </p>
         ) : (
           <ChartContainer config={chartConfig} className="aspect-auto h-[340px] w-full">
-            <LineChart data={chartData} margin={{ left: 4, right: 12, top: 8, bottom: 0 }}>
+            <LineChart
+              data={chartData}
+              margin={{ left: 4, right: 12, top: 8, bottom: 0 }}
+              style={{ cursor: "pointer" }}
+              onClick={(state) => {
+                const i = pointIndexFromClick(state, chartData.map((d) => d.label));
+                const bucket = i === null ? undefined : seriesPoints[i]?.bucket;
+                if (bucket) setSelectedBucket(bucket);
+              }}
+            >
               <CartesianGrid vertical={false} strokeDasharray="3 3" />
               <XAxis
                 dataKey="label"
@@ -753,6 +832,7 @@ export function Analytics() {
                 fontSize={11}
               />
               <YAxis tickLine={false} axisLine={false} width={48} fontSize={11} />
+              {selPoint && <ReferenceLine x={selPoint.label} stroke="#94a3b8" strokeDasharray="3 3" />}
               <ChartTooltip
                 content={
                   <ChartTooltipContent
@@ -777,6 +857,28 @@ export function Analytics() {
           </ChartContainer>
         )}
       </div>
+
+      {selPoint ? (
+        <DayDetail
+          heading={bucketHeading(selPoint.bucket, granularity)}
+          entries={entriesInBucket(rows, selectedIds, selPoint.bucket, granularity)}
+          platforms={platforms}
+          selectedIds={selectedIds}
+          usdPrimaryIds={usdPrimaryIds}
+          granularity={granularity}
+          hasPrev={selIndex > 0}
+          hasNext={selIndex < seriesPoints.length - 1}
+          onPrev={() => setSelectedBucket(seriesPoints[selIndex - 1]?.bucket ?? null)}
+          onNext={() => setSelectedBucket(seriesPoints[selIndex + 1]?.bucket ?? null)}
+          onClose={() => setSelectedBucket(null)}
+        />
+      ) : (
+        chartData.length > 0 && (
+          <p className="-mt-2 px-1 text-[10px] text-muted-foreground">
+            Tap or click a date on the graph to list its sessions.
+          </p>
+        )
+      )}
 
       <div className="rounded-lg border border-border bg-panel p-4">
         <div className="mb-2 flex items-center justify-between">
@@ -858,6 +960,22 @@ export function Analytics() {
               const stats = statsByPlatform.find((s) => s.platformId === p.id);
               const move = movementByPlatform.find((m) => m.platformId === p.id);
               if (!stats || !move) return null;
+              // No entries in this range is not the same as earning nothing.
+              if (stats.sessionCount === 0) {
+                return (
+                  <tr key={p.id} className="border-b border-border/60 last:border-0">
+                    <td className="px-3 py-2 font-medium">
+                      {p.displayName?.trim() || p.name}
+                      {p.status === "inactive" && (
+                        <span className="ml-1.5 text-[9px] uppercase text-muted-foreground">inactive</span>
+                      )}
+                    </td>
+                    <td colSpan={7} className="px-3 py-2 text-muted-foreground">
+                      No data in this range
+                    </td>
+                  </tr>
+                );
+              }
               return (
                 <tr key={p.id} className="border-b border-border/60 last:border-0">
                   <td className="px-3 py-2 font-medium">{p.displayName?.trim() || p.name}</td>
