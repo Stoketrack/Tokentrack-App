@@ -814,6 +814,8 @@ export function Analytics() {
         ) : (
           <ChartContainer config={chartConfig} className="aspect-auto h-[340px] w-full">
             <LineChart
+              // A new range or grouping starts the chart afresh, so no hover state from the old data can linger.
+              key={`${start}|${end}|${granularity}`}
               data={chartData}
               margin={{ left: 4, right: 12, top: 8, bottom: 0 }}
               style={{ cursor: "pointer" }}
