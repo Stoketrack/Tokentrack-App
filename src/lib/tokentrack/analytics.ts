@@ -1,4 +1,4 @@
-import type { DerivedRow, EntryRow } from "./types";
+Aimport type { DerivedRow, EntryRow } from "./types";
 import { deriveRow, durationMinutes, fmtUsd, normalizeHHmm } from "./store";
 
 export type MetricKey = "usd" | "tokens" | "usdPerHour" | "tokensPerHour" | "followers" | "hours";
@@ -474,7 +474,7 @@ export function computeWeekdayStats(
   >();
 
   for (const row of rows) {
-    if (!ids.has(row.platformId) || row.date < start || row.date > end) continue;
+    if (!ids.has(row.platformId) || row.date < start || row.date > end || row.isAdjustment) continue;
     const d = deriveRow(row);
     const cur = byDate.get(row.date) ?? { usd: 0, active: false, per: new Map() };
     cur.usd += d.usdValue;
@@ -648,7 +648,7 @@ export function buildSessions(
   const ids = new Set(platformIds);
   const out: PerfSession[] = [];
   for (const row of rows) {
-    if (!ids.has(row.platformId) || row.date < start || row.date > end) continue;
+    if (!ids.has(row.platformId) || row.date < start || row.date > end || row.isAdjustment) continue;
     const weekday = weekdayIndex(row.date);
     if (weekday === null) continue;
     const d = deriveRow(row);
@@ -872,7 +872,7 @@ const POPUP_TOTAL_LABELS: Partial<Record<MetricKey, string>> = {
   usd: "Total earned",
   tokens: "Total tokens",
   hours: "Total hours",
-  followers: "Total followers",
+  // followers deliberately absent: follower movement is only ever shown per platform
 };
 
 /**

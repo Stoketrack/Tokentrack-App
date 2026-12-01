@@ -123,78 +123,11 @@ interface PersistedState {
   rows: EntryRow[];
   payouts: Payout[];
   layout: Record<string, PanelLayout>;
-  settings: DashboardSettings;
-}
-
-/**
- * Account-level dashboard configuration: the background photo, header
- * avatar photo, and any free-dragged card positions. Unlike `layout`
- * (slot/minimised — browser-only), this is stored in Supabase, since it's
- * explicitly "account configuration" that should survive across devices,
- * not just across a refresh in the same browser.
- */
-export interface DashboardSettings {
-  backgroundImageUrl: string | null;
-  avatarImageUrl: string | null;
-  /** A platform missing here simply uses its normal grid slot. */
-  cardPositions: Record<string, { x: number; y: number }>;
-}
-
-const defaultSettings = (): DashboardSettings => ({
-  backgroundImageUrl: null,
-  avatarImageUrl: null,
-  cardPositions: {},
-});
-
-function dbToSettings(row: Record<string, unknown> | null): DashboardSettings {
-  if (!row) return defaultSettings();
-  const positionsRaw = row["card_positions"];
-  const cardPositions: Record<string, { x: number; y: number }> = {};
-  if (positionsRaw && typeof positionsRaw === "object") {
-    for (const [id, v] of Object.entries(positionsRaw as Record<string, unknown>)) {
-      const x = (v as { x?: unknown })?.x;
-      const y = (v as { y?: unknown })?.y;
-      if (
-        typeof x === "number" &&
-        typeof y === "number" &&
-        Number.isFinite(x) &&
-        Number.isFinite(y)
-      ) {
-        cardPositions[id] = { x, y };
-      }
-    }
-  }
-  return {
-    backgroundImageUrl:
-      typeof row["background_image_url"] === "string"
-        ? (row["background_image_url"] as string)
-        : null,
-    avatarImageUrl:
-      typeof row["avatar_image_url"] === "string" ? (row["avatar_image_url"] as string) : null,
-    cardPositions,
-  };
 }
 
 /** Fallback used only until the live USD/PHP rate arrives. Never user-editable. */
 export const FALLBACK_USD_PHP_RATE = 58.5;
 const RATE_CACHE_KEY = "tokentrack.fx.usdphp";
-
-const ACCEPTED_IMAGE_TYPES = ["image/jpeg", "image/png", "image/webp"];
-
-/** Shared by both the background and avatar uploads — same bucket, same validation. */
-async function uploadToMediaBucket(file: File, folder: "backgrounds" | "avatars"): Promise<string> {
-  if (!ACCEPTED_IMAGE_TYPES.includes(file.type)) {
-    throw new Error("Please choose a JPG, PNG, or WebP image.");
-  }
-  const ext = file.type === "image/png" ? "png" : file.type === "image/webp" ? "webp" : "jpg";
-  const path = `${folder}/${Date.now()}-${Math.random().toString(36).slice(2, 8)}.${ext}`;
-  const { error } = await supabase.storage
-    .from("tokentrack-media")
-    .upload(path, file, { upsert: true, contentType: file.type });
-  if (error) throw new Error(`Upload failed: ${error.message}`);
-  const { data } = supabase.storage.from("tokentrack-media").getPublicUrl(path);
-  return data.publicUrl;
-}
 
 const defaultLayout = (platforms: Platform[]): Record<string, PanelLayout> => {
   const out: Record<string, PanelLayout> = {};
@@ -233,9 +166,7 @@ function sanitizeLayout(
         ? (entry as { slot: number }).slot
         : null;
     const minimised =
-      entry &&
-      typeof entry === "object" &&
-      typeof (entry as { minimised?: unknown }).minimised === "boolean"
+      entry && typeof entry === "object" && typeof (entry as { minimised?: unknown }).minimised === "boolean"
         ? (entry as { minimised: boolean }).minimised
         : false;
     if (slot !== null && !used.has(slot)) {
@@ -258,7 +189,6 @@ const emptyState = (): PersistedState => ({
   rows: [],
   payouts: [],
   layout: defaultLayout(DEFAULT_PLATFORMS),
-  settings: defaultSettings(),
 });
 
 /** Bring stored records forward without ever discarding history. */
@@ -347,6 +277,7 @@ function dbToEntryRow(row: any): EntryRow {
     obsProblem: row.obs_problem ?? null,
     streamMasterProblem: row.stream_master_problem ?? null,
     resetCount: row.reset_count ?? null,
+    isAdjustment: row.is_adjustment ?? false,
   };
 }
 
@@ -417,6 +348,8 @@ function entryRowToDb(r: EntryRow): Record<string, unknown> {
     obs_problem: r.obsProblem ?? null,
     stream_master_problem: r.streamMasterProblem ?? null,
     reset_count: r.resetCount ?? null,
+    // Only sent when set: a database without the marker column still accepts every normal entry.
+    ...(r.isAdjustment ? { is_adjustment: true } : {}),
   };
 }
 
@@ -433,6 +366,20 @@ function payoutToDb(p: Payout): Record<string, unknown> {
     note: p.note,
     created_at: p.createdAt,
   };
+}
+
+/**
+ * Saves platforms by key, working on either database shape:
+ *  - once platforms belong to individual users, a platform is identified by
+ *    (user_id, id), so two users can each have their own "pf-chaturbate";
+ *  - before that migration, the key is just id.
+ * The per-user key is tried first and the single-column key is the fallback,
+ * so the app keeps working before, during and after the ownership migration.
+ */
+async function upsertPlatforms(rows: Record<string, unknown>[]) {
+  const perUser = await supabase.from("tokentrack_platforms").upsert(rows, { onConflict: "user_id,id" });
+  if (!perUser.error) return perUser;
+  return supabase.from("tokentrack_platforms").upsert(rows, { onConflict: "id" });
 }
 
 function platformPatchToDb(patch: Partial<Platform>): Record<string, unknown> {
@@ -480,8 +427,10 @@ function entryPatchToDb(patch: Partial<EntryRow>): Record<string, unknown> {
   if (patch.connectionDropped !== undefined) db.connection_dropped = patch.connectionDropped;
   if (patch.siteRequiredReset !== undefined) db.site_required_reset = patch.siteRequiredReset;
   if (patch.obsProblem !== undefined) db.obs_problem = patch.obsProblem;
-  if (patch.streamMasterProblem !== undefined) db.stream_master_problem = patch.streamMasterProblem;
+  if (patch.streamMasterProblem !== undefined)
+    db.stream_master_problem = patch.streamMasterProblem;
   if (patch.resetCount !== undefined) db.reset_count = patch.resetCount;
+  if (patch.isAdjustment !== undefined) db["is_adjustment"] = patch.isAdjustment;
   return db;
 }
 /* eslint-enable @typescript-eslint/no-explicit-any */
@@ -717,22 +666,6 @@ interface StoreValue {
    */
   resetLayout: () => void;
   restoreAll: () => void;
-  /** Dashboard background photo URL, or null for the default background. */
-  backgroundImageUrl: string | null;
-  /** Header avatar photo URL, or null for the default person icon. */
-  avatarImageUrl: string | null;
-  /** A platform missing here simply uses its normal grid slot. */
-  cardPositions: Record<string, { x: number; y: number }>;
-  /** Uploads and sets the dashboard background photo. Throws with a readable message on failure. */
-  uploadBackgroundImage: (file: File) => Promise<void>;
-  /** Clears the background photo, reverting to the default background. */
-  removeBackgroundImage: () => void;
-  /** Uploads and sets the header avatar photo. Throws with a readable message on failure. */
-  uploadAvatarImage: (file: File) => Promise<void>;
-  /** Saves (or clears, with null) a platform's free-dragged pixel position. */
-  setCardPosition: (platformId: string, pos: { x: number; y: number } | null) => void;
-  /** Clears every free-dragged position — cards fall back to the normal grid. Manual only, never automatic. */
-  resetCardPositions: () => void;
 }
 
 export interface PlatformSummary {
@@ -790,26 +723,19 @@ export function TokenTrackProvider({ children }: { children: ReactNode }) {
 
       // 2. Load all operational data from Supabase
       try {
-        const [platformsRes, entriesRes, payoutsRes, settingsRes] = await Promise.all([
+        const [platformsRes, entriesRes, payoutsRes] = await Promise.all([
           supabase.from("tokentrack_platforms").select("*").order("slot"),
           supabase.from("tokentrack_entries").select("*"),
           supabase.from("tokentrack_payouts").select("*"),
-          // Missing table/row (e.g. the migration hasn't been applied yet)
-          // degrades to defaults rather than breaking the rest of the app —
-          // this is purely cosmetic account config, not operational data.
-          supabase.from("tokentrack_settings").select("*").eq("id", "default").maybeSingle(),
         ]);
 
         if (platformsRes.error) throw platformsRes.error;
         if (entriesRes.error) throw entriesRes.error;
         if (payoutsRes.error) throw payoutsRes.error;
-        if (settingsRes.error)
-          console.error("Failed to load dashboard settings:", settingsRes.error);
 
         const platforms = (platformsRes.data ?? []).map(dbToPlatform);
         const rows = (entriesRes.data ?? []).map(dbToEntryRow);
         const payouts = (payoutsRes.data ?? []).map(dbToPayout);
-        const settings = dbToSettings(settingsRes.data as Record<string, unknown> | null);
 
         if (!cancelled) {
           setState({
@@ -817,7 +743,6 @@ export function TokenTrackProvider({ children }: { children: ReactNode }) {
             rows,
             payouts,
             layout,
-            settings,
           });
         }
       } catch (e) {
@@ -930,25 +855,6 @@ export function TokenTrackProvider({ children }: { children: ReactNode }) {
 
   const currentTokensFor = useCallback(
     (platformId: string) => {
-      const platform = state.platforms.find((p) => p.id === platformId);
-      // USD-authoritative platforms (e.g. BongaCams, Cam4) report a dollar
-      // balance; their token figure is only ever an approximation at the
-      // configured rate. Summing stored token figures on those platforms
-      // builds a second, independent ledger (rows saved without tokens,
-      // an opening balance with no tokens, payouts converted at a different
-      // rate…) that drifts away from the dollar balance — showing up as a
-      // phantom negative token balance. So the token balance is derived
-      // from the same dollar balance the card shows, at the same rate.
-      if (platform?.inputMode === "usd" && platform.tokenValueUsd) {
-        const earnedUsd = state.rows
-          .filter((r) => r.platformId === platformId)
-          .reduce((sum, r) => sum + deriveRow(r).usdValue, 0);
-        const paidUsd = state.payouts
-          .filter((p) => p.platformId === platformId)
-          .reduce((sum, p) => sum + p.amountUsd, 0);
-        const balanceUsd = (platform.openingBalanceUsd ?? 0) + earnedUsd - paidUsd;
-        return Math.round(balanceUsd / platform.tokenValueUsd);
-      }
       const earned = state.rows
         .filter((r) => r.platformId === platformId)
         .reduce((sum, r) => sum + (r.tokens ?? 0), 0);
@@ -957,7 +863,7 @@ export function TokenTrackProvider({ children }: { children: ReactNode }) {
         .reduce((sum, p) => sum + (p.tokensAmount ?? 0), 0);
       return earned - paidTokens;
     },
-    [state.rows, state.payouts, state.platforms],
+    [state.rows, state.payouts],
   );
 
   const currentFollowersFor = useCallback(
@@ -1167,12 +1073,9 @@ export function TokenTrackProvider({ children }: { children: ReactNode }) {
           platformsUpserted += 1;
         }
         if (backup.platforms.length) {
-          void supabase
-            .from("tokentrack_platforms")
-            .upsert(backup.platforms.map(platformToDb), { onConflict: "id" })
-            .then(({ error }) => {
-              if (error) console.error("Failed to persist restored platforms:", error);
-            });
+          void upsertPlatforms(backup.platforms.map(platformToDb)).then(({ error }) => {
+            if (error) console.error("Failed to persist restored platforms:", error);
+          });
         }
         return { ...s, platforms };
       });
@@ -1200,9 +1103,6 @@ export function TokenTrackProvider({ children }: { children: ReactNode }) {
       rows: state.rows,
       payouts: state.payouts,
       layout: state.layout,
-      backgroundImageUrl: state.settings.backgroundImageUrl,
-      avatarImageUrl: state.settings.avatarImageUrl,
-      cardPositions: state.settings.cardPositions,
       usdPhpRate: fx.rate,
       rateUpdatedAt: fx.updatedAt,
       rateIsLive: fx.live,
@@ -1218,67 +1118,50 @@ export function TokenTrackProvider({ children }: { children: ReactNode }) {
       totalUsdFor,
       currentTokensFor,
       payoutsFor,
-      addPayout: ({ platformId, date, time, amountUsd, tokensAmount, note }) => {
-        const platform = state.platforms.find((p) => p.id === platformId);
-        if (!platform || !Number.isFinite(amountUsd) || amountUsd <= 0) return;
-        const payout: Payout = {
-          id: `payout-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
-          platformId,
-          date,
-          time: time ?? null,
-          amountUsd,
-          tokensAmount: tokensAmount ?? null,
-          destination: platform.payoutDestination ?? "Unassigned",
-          usdPhpRateAtEntry: fx.rate,
-          note: note ?? "",
-          createdAt: new Date().toISOString(),
-        };
-        // Same fix as addRow: only reflected on the dashboard once Supabase
-        // confirms the write, so a failed payout save can't zero out (or
-        // partially zero out) a balance that was never actually recorded.
-        void supabase
-          .from("tokentrack_payouts")
-          .insert(payoutToDb(payout))
-          .then(({ error }) => {
-            if (error) {
-              console.error(
-                "Failed to persist payout — not applied to the dashboard so it can't show an unsaved balance change:",
-                error,
-              );
-              return;
-            }
-            setState((s) => ({ ...s, payouts: [...s.payouts, payout] }));
-          });
-      },
-      addRow: (row) => {
-        const now = new Date().toISOString();
-        const full: EntryRow = {
-          origin: "manual",
-          verified: false,
-          ...row,
-          importKey: rowImportKey(row),
-          id: `row-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
-          createdAt: now,
-          updatedAt: now,
-        };
-        // Commit to local state only once the write is confirmed. Updating
-        // optimistically and only logging on failure let the dashboard show
-        // a figure that was never actually saved — correct until reload,
-        // wrong after, with no indication anything had failed.
-        void supabase
-          .from("tokentrack_entries")
-          .insert(entryRowToDb(full))
-          .then(({ error }) => {
-            if (error) {
-              console.error(
-                "Failed to persist entry row — not applied to the dashboard so it can't show an unsaved figure:",
-                error,
-              );
-              return;
-            }
-            setState((s) => ({ ...s, rows: [...s.rows, full] }));
-          });
-      },
+      addPayout: ({ platformId, date, time, amountUsd, tokensAmount, note }) =>
+        setState((s) => {
+          const platform = s.platforms.find((p) => p.id === platformId);
+          if (!platform || !Number.isFinite(amountUsd) || amountUsd <= 0) return s;
+          const payout: Payout = {
+            id: `payout-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+            platformId,
+            date,
+            time: time ?? null,
+            amountUsd,
+            tokensAmount: tokensAmount ?? null,
+            destination: platform.payoutDestination ?? "Unassigned",
+            usdPhpRateAtEntry: fx.rate,
+            note: note ?? "",
+            createdAt: new Date().toISOString(),
+          };
+          void supabase
+            .from("tokentrack_payouts")
+            .insert(payoutToDb(payout))
+            .then(({ error }) => {
+              if (error) console.error("Failed to persist payout:", error);
+            });
+          return { ...s, payouts: [...s.payouts, payout] };
+        }),
+      addRow: (row) =>
+        setState((s) => {
+          const now = new Date().toISOString();
+          const full: EntryRow = {
+            origin: "manual",
+            verified: false,
+            ...row,
+            importKey: rowImportKey(row),
+            id: `row-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+            createdAt: now,
+            updatedAt: now,
+          };
+          void supabase
+            .from("tokentrack_entries")
+            .insert(entryRowToDb(full))
+            .then(({ error }) => {
+              if (error) console.error("Failed to persist entry row:", error);
+            });
+          return { ...s, rows: [...s.rows, full] };
+        }),
       importRows: importRowsImpl,
       importPayouts: importPayoutsImpl,
       createBackup: (): TokenTrackBackup => ({
@@ -1292,52 +1175,29 @@ export function TokenTrackProvider({ children }: { children: ReactNode }) {
       restoreBackup: restoreBackupImpl,
       updateRow: (id, patch) => {
         const now = new Date().toISOString();
-        // Confirm-then-commit, same as addRow above: an edit that fails to
-        // save (e.g. in Reconciliation) now simply leaves the dashboard
-        // showing the last good figure, instead of a corrected one that
-        // silently reverts on the next reload.
+        setState((s) => ({
+          ...s,
+          rows: s.rows.map((r) => (r.id === id ? { ...r, ...patch, updatedAt: now } : r)),
+        }));
         void supabase
           .from("tokentrack_entries")
           .update({ ...entryPatchToDb(patch), updated_at: now })
           .eq("id", id)
           .then(({ error }) => {
-            if (error) {
-              console.error(
-                "Failed to persist row update — dashboard left showing the last saved figure:",
-                error,
-              );
-              return;
-            }
-            setState((s) => ({
-              ...s,
-              rows: s.rows.map((r) => (r.id === id ? { ...r, ...patch, updatedAt: now } : r)),
-            }));
+            if (error) console.error("Failed to persist row update:", error);
           });
       },
       deleteRow: (id) => {
+        setState((s) => ({ ...s, rows: s.rows.filter((r) => r.id !== id) }));
         void supabase
           .from("tokentrack_entries")
           .delete()
           .eq("id", id)
           .then(({ error }) => {
-            if (error) {
-              console.error(
-                "Failed to delete row — left in place since the delete didn't actually save:",
-                error,
-              );
-              return;
-            }
-            setState((s) => ({ ...s, rows: s.rows.filter((r) => r.id !== id) }));
+            if (error) console.error("Failed to delete row:", error);
           });
       },
       updatePlatform: (id, patch) => {
-        // Unlike addRow/updateRow/deleteRow/addPayout, this drives Settings
-        // text fields that fire on every keystroke — waiting for a network
-        // round-trip before showing what was typed (the confirm-then-commit
-        // pattern used for entries/payouts) makes normal typing drop
-        // characters. A failed settings save can just be retried; it
-        // doesn't silently corrupt a running balance the way a lost entry
-        // or payout would, so it's safe to stay optimistic here.
         setState((s) => ({
           ...s,
           platforms: s.platforms.map((p) => (p.id === id ? { ...p, ...patch } : p)),
@@ -1361,7 +1221,8 @@ export function TokenTrackProvider({ children }: { children: ReactNode }) {
             },
           },
         })),
-      resetLayout: () => setState((s) => ({ ...s, layout: defaultLayout(s.platforms) })),
+      resetLayout: () =>
+        setState((s) => ({ ...s, layout: defaultLayout(s.platforms) })),
       restoreAll: () =>
         setState((s) => ({
           ...s,
@@ -1369,66 +1230,6 @@ export function TokenTrackProvider({ children }: { children: ReactNode }) {
             Object.entries(s.layout).map(([k, v]) => [k, { ...v, minimised: false }]),
           ),
         })),
-      uploadBackgroundImage: async (file) => {
-        const url = await uploadToMediaBucket(file, "backgrounds");
-        setState((s) => ({ ...s, settings: { ...s.settings, backgroundImageUrl: url } }));
-        const { error } = await supabase
-          .from("tokentrack_settings")
-          .upsert({ id: "default", background_image_url: url }, { onConflict: "id" });
-        if (error) console.error("Failed to save background photo:", error);
-      },
-      removeBackgroundImage: () => {
-        setState((s) => ({ ...s, settings: { ...s.settings, backgroundImageUrl: null } }));
-        void supabase
-          .from("tokentrack_settings")
-          .upsert({ id: "default", background_image_url: null }, { onConflict: "id" })
-          .then(({ error }) => {
-            if (error) console.error("Failed to clear background photo:", error);
-          });
-      },
-      uploadAvatarImage: async (file) => {
-        const url = await uploadToMediaBucket(file, "avatars");
-        setState((s) => ({ ...s, settings: { ...s.settings, avatarImageUrl: url } }));
-        const { error } = await supabase
-          .from("tokentrack_settings")
-          .upsert({ id: "default", avatar_image_url: url }, { onConflict: "id" });
-        if (error) console.error("Failed to save avatar photo:", error);
-      },
-      setCardPosition: (platformId, pos) => {
-        setState((s) => {
-          const cardPositions = { ...s.settings.cardPositions };
-          if (pos) cardPositions[platformId] = pos;
-          else delete cardPositions[platformId];
-          return { ...s, settings: { ...s.settings, cardPositions } };
-        });
-        void supabase
-          .from("tokentrack_settings")
-          .upsert(
-            {
-              id: "default",
-              card_positions: pos
-                ? { ...state.settings.cardPositions, [platformId]: pos }
-                : Object.fromEntries(
-                    Object.entries(state.settings.cardPositions).filter(
-                      ([id]) => id !== platformId,
-                    ),
-                  ),
-            },
-            { onConflict: "id" },
-          )
-          .then(({ error }) => {
-            if (error) console.error("Failed to save card position:", error);
-          });
-      },
-      resetCardPositions: () => {
-        setState((s) => ({ ...s, settings: { ...s.settings, cardPositions: {} } }));
-        void supabase
-          .from("tokentrack_settings")
-          .upsert({ id: "default", card_positions: {} }, { onConflict: "id" })
-          .then(({ error }) => {
-            if (error) console.error("Failed to reset card positions:", error);
-          });
-      },
     }),
     [
       ready,

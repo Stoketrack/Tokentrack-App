@@ -100,6 +100,14 @@ export interface EntryRow {
   streamMasterProblem?: boolean | null;
   /** Single-choice reset count for the session; null/undefined means not answered. */
   resetCount?: ResetCount | null;
+  /**
+   * True for entries that correct or carry forward a balance — an opening
+   * balance, a catch-up or a reconciliation fix — rather than record real
+   * streaming earnings. They stay in the financial records but are left out
+   * of the earnings graphs and session statistics. Absent on entries saved
+   * before the marker existed, which means "a genuine session".
+   */
+  isAdjustment?: boolean | null;
   /** Where the record came from. Manual rows are provisional until verified. */
   origin: RecordOrigin;
   /** True only when the figures came from (or were confirmed by) platform data. */
