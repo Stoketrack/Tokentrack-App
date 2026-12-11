@@ -114,7 +114,7 @@ function RowLabel({ g, weekday }: { g: GroupStat; weekday: boolean }) {
       </span>
       {g.exceptionalSessions > 0 && (
         <span className="ml-1.5 text-[9px] font-semibold uppercase text-amber-400">
-          ★ {g.exceptionalSessions} exceptional
+          ★ {g.exceptionalSessions} big
         </span>
       )}
     </td>
@@ -161,12 +161,12 @@ function TypicalTable({ stats, weekday }: { stats: GroupStat[]; weekday: boolean
         <thead>
           <tr className="border-b border-border">
             <Th>{weekday ? "Day" : "Time of day"}</Th>
-            <Th>Median / session</Th>
-            <Th>Typical range</Th>
-            <Th>Median / day</Th>
-            <Th>Actual avg / day</Th>
-            <Th>Typical $ / hr</Th>
-            <Th>Sample</Th>
+            <Th>Usual session</Th>
+            <Th>Usual range</Th>
+            <Th>Usual day</Th>
+            <Th>Average day</Th>
+            <Th>Usual $ / hour</Th>
+            <Th>Based on</Th>
           </tr>
         </thead>
         <tbody>
@@ -312,7 +312,7 @@ export function PerformanceAnalytics({
         <span>
           <span className="label-micro block">Performance analytics</span>
           <span className="text-[11px] text-muted-foreground">
-            Weekday, time of day and exceptional sessions · {start} → {end}
+            Weekday, time of day and big sessions · {start} → {end}
           </span>
         </span>
         <ChevronDown className={cn("size-4 shrink-0 text-muted-foreground transition-transform", open && "rotate-180")} />
@@ -407,8 +407,8 @@ export function PerformanceAnalytics({
                 {(
                   [
                     ["actual", "Actual earnings"],
-                    ["typical", "Typical performance"],
-                    ["exceptional", `Exceptional sessions${flagged.length ? ` (${flagged.length})` : ""}`],
+                    ["typical", "Usual earnings"],
+                    ["exceptional", `Big sessions${flagged.length ? ` (${flagged.length})` : ""}`],
                   ] as [Tab, string][]
                 ).map(([key, label]) => (
                   <button
@@ -442,18 +442,18 @@ export function PerformanceAnalytics({
                   {rank ? (
                     <div className="rounded-md border border-emerald-500/30 bg-emerald-500/10 px-3 py-2 text-xs text-emerald-400">
                       <p>
-                        <span className="font-semibold uppercase tracking-wider">Best typical day: {rank.best.label}</span> —{" "}
-                        <span className="numeric font-semibold">{fmtUsd(rank.best.medianPerDay ?? 0)}</span> on a typical
+                        <span className="font-semibold uppercase tracking-wider">Best usual day: {rank.best.label}</span> —{" "}
+                        <span className="numeric font-semibold">{fmtUsd(rank.best.medianPerDay ?? 0)}</span> on a usual
                         streaming day ({plural(rank.best.days, "day")})
                       </p>
                       <p className="mt-0.5 text-emerald-400/80">
-                        Weakest typical day: <span className="font-semibold uppercase">{rank.worst.label}</span> —{" "}
+                        Weakest usual day: <span className="font-semibold uppercase">{rank.worst.label}</span> —{" "}
                         <span className="numeric">{fmtUsd(rank.worst.medianPerDay ?? 0)}</span> ({plural(rank.worst.days, "day")})
                       </p>
                       {rank.best.exceptionalSessions > 0 && (
                         <p className="mt-1 text-amber-400">
-                          {rank.best.label} includes {plural(rank.best.exceptionalSessions, "exceptional session")}. The typical
-                          figure is a median, so it isn't pulled up by them.
+                          {rank.best.label} includes {plural(rank.best.exceptionalSessions, "big session")}. The usual figure is
+                          the middle of your results, so it isn't pulled up by them.
                         </p>
                       )}
                     </div>
@@ -470,15 +470,15 @@ export function PerformanceAnalytics({
                     </p>
                   )}
                   <p className="text-[11px] text-muted-foreground">
-                    "Typical" uses the median, so one unusually large session can't distort it. "Actual avg / day" is the plain
-                    average including everything — it turns amber when it sits well above the typical figure.
+                    "Usual" means the middle of your results, so one unusually large session can't distort it. "Average day" is the plain
+                    average including everything — it turns amber when it sits well above the usual figure.
                   </p>
                   <TypicalTable stats={weekdayStats} weekday />
                   <TypicalTable stats={bandStats} weekday={false} />
 
                   <div>
                     <p className="mb-1 text-[10px] font-semibold uppercase tracking-wider text-muted-foreground">
-                      Day × time of day — median per session (number of sessions)
+                      Day × time of day — usual session (number of sessions)
                     </p>
                     <div className="overflow-x-auto">
                       <table className="w-full min-w-[520px] text-xs">
@@ -532,7 +532,7 @@ export function PerformanceAnalytics({
                     <p>{exceptional.rule}</p>
                     {exceptional.reliable && exceptional.median !== null && exceptional.threshold !== null && (
                       <p className="mt-1">
-                        Typical session: <span className="numeric font-semibold text-foreground">{fmtUsd(exceptional.median)}</span>{" "}
+                        Usual session: <span className="numeric font-semibold text-foreground">{fmtUsd(exceptional.median)}</span>{" "}
                         · flagged above{" "}
                         <span className="numeric font-semibold text-foreground">{fmtUsd(exceptional.threshold)}</span> · baseline of{" "}
                         {plural(exceptional.sessionCount, "timed session")}
@@ -569,7 +569,7 @@ export function PerformanceAnalytics({
                               <Th>Platform</Th>
                               <Th>Time of day</Th>
                               <Th>Earned</Th>
-                              <Th>× typical</Th>
+                              <Th>× usual</Th>
                               <Th>Note</Th>
                             </tr>
                           </thead>

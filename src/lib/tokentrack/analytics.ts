@@ -1,4 +1,4 @@
-Aimport type { DerivedRow, EntryRow } from "./types";
+import type { DerivedRow, EntryRow } from "./types";
 import { deriveRow, durationMinutes, fmtUsd, normalizeHHmm } from "./store";
 
 export type MetricKey = "usd" | "tokens" | "usdPerHour" | "tokensPerHour" | "followers" | "hours";
@@ -743,13 +743,13 @@ export function detectExceptional(sessions: PerfSession[]): ExceptionalResult {
   let rule: string;
   if (mad > 0) {
     threshold = med + (EXCEPTIONAL_Z * mad) / 0.6745;
-    rule = `Flagged when a session earns more than the median + ${EXCEPTIONAL_Z} × MAD ÷ 0.6745 (a robust "far above normal" test that one big tip can't skew).`;
+    rule = "Flagged when a session earns far more than your usual sessions — a test that one big tip can't distort.";
   } else {
     const q1 = quantile(values, 0.25) ?? 0;
     const q3 = quantile(values, 0.75) ?? 0;
     if (q3 - q1 > 0) {
       threshold = q3 + 3 * (q3 - q1);
-      rule = "Sessions are very uniform, so flagged when above Q3 + 3 × the interquartile range.";
+      rule = "Your sessions are very similar, so one is flagged only if it is far above the top of your usual range.";
     } else {
       return empty("Sessions are identical in value, so nothing stands out.", mad);
     }
@@ -1029,4 +1029,184 @@ export function pointIndexFromClick(
     if (j >= 0) return j;
   }
   return null;
+}
+
+// ── Weekly earnings & platform share ───────────────────────
+//
+// Both count ACTUAL recorded session earnings only. Payouts live in a
+// separate table and never appear here; opening balances are a platform
+// setting, not an entry; and entries marked as balance adjustments (catch-up
+// or correction entries) are left out. Nothing is rewritten or removed — the
+// adjustments stay in the financial records.
+
+const DAY_MS = 86_400_000;
+const addDays = (date: string, n: number) =>
+  new Date(new Date(date).getTime() + n * DAY_MS).toISOString().slice(0, 10);
+const round1 = (n: number) => Math.round(n * 10) / 10;
+
+/** Today's calendar date in the Philippines (yyyy-mm-dd), whatever timezone the device is set to. */
+export function todayPH(now: Date = new Date()): string {
+  return new Intl.DateTimeFormat("en-CA", {
+    timeZone: "Asia/Manila",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+  }).format(now);
+}
+
+export interface IsoWeek {
+  isoYear: number;
+  isoWeek: number;
+  /** The Monday of the week, yyyy-mm-dd. */
+  start: string;
+  /** The Sunday of the week, yyyy-mm-dd. */
+  end: string;
+}
+
+/**
+ * ISO 8601 week of a yyyy-mm-dd date: weeks run Monday–Sunday and belong to
+ * the year that contains their Thursday, so the last days of December can be
+ * week 1 of the next year (and early January week 52/53 of the last).
+ */
+export function isoWeekOf(date: string): IsoWeek | null {
+  const d = new Date(date);
+  if (Number.isNaN(d.getTime())) return null;
+  const dow = (d.getUTCDay() + 6) % 7; // Monday = 0
+  const monday = new Date(d.getTime() - dow * DAY_MS);
+  const thursday = new Date(monday.getTime() + 3 * DAY_MS);
+  const isoYear = thursday.getUTCFullYear();
+  const dayIndex = Math.round((thursday.getTime() - Date.UTC(isoYear, 0, 1)) / DAY_MS);
+  const start = monday.toISOString().slice(0, 10);
+  return { isoYear, isoWeek: Math.floor(dayIndex / 7) + 1, start, end: addDays(start, 6) };
+}
+
+export interface WeekDay {
+  date: string;
+  /** 0 = Monday … 6 = Sunday. */
+  weekday: number;
+  usd: number;
+}
+
+export interface WeekBucket extends IsoWeek {
+  /** Total of the seven daily figures below — what you'd get adding them up by hand. */
+  usd: number;
+  days: WeekDay[];
+  /** Days in the week that actually have earnings recorded. */
+  streamingDays: number;
+  /** The current (not yet finished) week, by Philippine date. */
+  inProgress: boolean;
+}
+
+/**
+ * Actual USD earned in each calendar week, oldest first, from the first week
+ * with any earnings through the current week. Weeks with nothing recorded are
+ * kept as $0 so a quiet week shows up as a quiet week, not as a gap.
+ */
+export function computeWeeklyEarnings(
+  rows: EntryRow[],
+  platformIds: string[],
+  today: string,
+): WeekBucket[] {
+  const ids = new Set(platformIds);
+  const perDate = new Map<string, number>();
+  for (const row of rows) {
+    if (!ids.has(row.platformId) || row.isAdjustment) continue;
+    perDate.set(row.date, (perDate.get(row.date) ?? 0) + deriveRow(row).usdValue);
+  }
+  const dates = [...perDate.keys()].filter((d) => isoWeekOf(d) !== null).sort();
+  if (dates.length === 0) return [];
+
+  const first = (isoWeekOf(dates[0] as string) as IsoWeek).start;
+  const lastData = (isoWeekOf(dates[dates.length - 1] as string) as IsoWeek).start;
+  const current = isoWeekOf(today)?.start ?? lastData;
+  const last = current > lastData ? current : lastData;
+
+  const weeks: WeekBucket[] = [];
+  for (let start = first; start <= last; start = addDays(start, 7)) {
+    const w = isoWeekOf(start) as IsoWeek;
+    const days: WeekDay[] = Array.from({ length: 7 }, (_, i) => {
+      const date = addDays(start, i);
+      return { date, weekday: i, usd: round2(perDate.get(date) ?? 0) };
+    });
+    weeks.push({
+      ...w,
+      days,
+      usd: round2(days.reduce((sum, x) => sum + x.usd, 0)),
+      streamingDays: days.filter((x) => perDate.has(x.date)).length,
+      inProgress: today >= w.start && today <= w.end,
+    });
+  }
+  return weeks;
+}
+
+/** This week against the one before it. Percentage is null when last week earned nothing to compare with. */
+export function compareWeeks(
+  current: WeekBucket,
+  previous: WeekBucket | undefined,
+): { diffUsd: number; pct: number | null } | null {
+  if (!previous) return null;
+  const diffUsd = round2(current.usd - previous.usd);
+  return { diffUsd, pct: previous.usd > 0 ? round1((diffUsd / previous.usd) * 100) : null };
+}
+
+export interface PlatformShare {
+  platformId: string;
+  usd: number;
+  /** Share of the combined earnings of the platforms that earned something, to one decimal. */
+  pct: number;
+}
+
+/**
+ * Each platform's contribution to actual earnings in a date range. Only
+ * platforms that earned something become part of the whole, so a platform
+ * with nothing in the period can't distort the picture; those are returned
+ * separately so they can still be listed.
+ */
+export function computePlatformShares(
+  rows: EntryRow[],
+  platformIds: string[],
+  start: string,
+  end: string,
+): { shares: PlatformShare[]; total: number; noEarnings: string[] } {
+  const totals = new Map<string, number>(platformIds.map((id) => [id, 0]));
+  for (const row of rows) {
+    if (!totals.has(row.platformId) || row.isAdjustment || row.date < start || row.date > end) continue;
+    totals.set(row.platformId, (totals.get(row.platformId) ?? 0) + deriveRow(row).usdValue);
+  }
+  const earning = [...totals.entries()]
+    .map(([platformId, usd]) => ({ platformId, usd: round2(usd) }))
+    .filter((x) => x.usd > 0)
+    .sort((a, b) => b.usd - a.usd);
+  const total = round2(earning.reduce((sum, x) => sum + x.usd, 0));
+  return {
+    shares: earning.map((x) => ({ ...x, pct: total > 0 ? round1((x.usd / total) * 100) : 0 })),
+    total,
+    noEarnings: platformIds.filter((id) => !earning.some((x) => x.platformId === id)),
+  };
+}
+
+/**
+ * Entries whose note reads like an opening balance or catch-up but which
+ * haven't been marked as adjustments. This only ever WARNS — nothing is
+ * excluded because of a note; the marker column is the single source of truth.
+ * Only entries that carry money matter: the warning exists to catch amounts
+ * that could inflate the graphs, and a $0 note can't.
+ */
+export function suspectedCatchUps(
+  rows: EntryRow[],
+  platformIds: string[],
+): { count: number; usd: number; dates: string[] } {
+  const ids = new Set(platformIds);
+  const hits = rows.filter(
+    (r) =>
+      ids.has(r.platformId) &&
+      !r.isAdjustment &&
+      /opening\s*balance|catch[-\s]?up|reconcil/i.test(r.note ?? "") &&
+      deriveRow(r).usdValue !== 0,
+  );
+  return {
+    count: hits.length,
+    usd: round2(hits.reduce((sum, r) => sum + deriveRow(r).usdValue, 0)),
+    dates: [...new Set(hits.map((r) => r.date))].sort(),
+  };
 }

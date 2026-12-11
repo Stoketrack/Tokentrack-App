@@ -1,7 +1,7 @@
 import { useMemo, useState } from "react";
 import {
   ReferenceLine, CartesianGrid, Line, LineChart, XAxis, YAxis } from "recharts";
-import { ArrowDown, ArrowUp, Minus, TrendingUp } from "lucide-react";
+import { ArrowDown, ArrowUp, Minus, TrendingUp, ChevronDown } from "lucide-react";
 import {
   ChartContainer,
   ChartTooltip,
@@ -11,6 +11,7 @@ import {
 import { TrendBadge } from "@/components/tokentrack/TrendBadge";
 import { cn } from "@/lib/utils";
 import { PerformanceAnalytics } from "@/components/tokentrack/PerformanceAnalytics";
+import { PlatformEarnings, WeeklyEarnings } from "@/components/tokentrack/EarningsGraphs";
 import { DayDetail } from "@/components/tokentrack/DayDetail";
 import type { EntryRow } from "@/lib/tokentrack/types";
 import {
@@ -116,6 +117,66 @@ function FxWidget() {
           ? `Live · updated ${rateUpdatedAt ? new Date(rateUpdatedAt).toLocaleTimeString() : "—"}`
           : "Fetching live rate…"}
       </p>
+    </div>
+  );
+}
+
+/** Follower change for each platform on its own — never added across platforms, since they're different audiences. */
+function FollowerMovement({
+  stats,
+  labels,
+}: {
+  stats: { platformId: string; followerChange: number | null }[];
+  labels: Record<string, { short: string; full: string }>;
+}) {
+  if (stats.length === 0) return null;
+  return (
+    <div className="rounded-lg border border-border bg-panel px-3 py-2">
+      <p className="label-micro mb-1.5">Follower movement by platform</p>
+      <ul className="flex flex-wrap gap-x-5 gap-y-1 text-xs">
+        {stats.map((x) => (
+          <li key={x.platformId} className="flex items-baseline gap-1.5">
+            <span className="font-semibold">{labels[x.platformId]?.short ?? x.platformId}</span>
+            <span
+              className={cn(
+                "numeric",
+                x.followerChange === null || x.followerChange === 0
+                  ? "text-muted-foreground"
+                  : x.followerChange > 0
+                    ? "text-emerald-400"
+                    : "text-token",
+              )}
+            >
+              {x.followerChange === null ? "—" : `${x.followerChange > 0 ? "+" : ""}${x.followerChange.toLocaleString("en-US")}`}
+            </span>
+          </li>
+        ))}
+      </ul>
+    </div>
+  );
+}
+
+/** Reserved home for the future currency converter. Deliberately empty of fake controls until it is built. */
+function ForexSection() {
+  const [open, setOpen] = useState(false);
+  return (
+    <div className="rounded-lg border border-border bg-panel">
+      <button
+        type="button"
+        onClick={() => setOpen((o) => !o)}
+        aria-expanded={open}
+        className="flex w-full items-center justify-between gap-3 p-4 text-left"
+      >
+        <span className="label-micro">Currency Exchange — Forex Converter</span>
+        <ChevronDown className={cn("size-4 shrink-0 text-muted-foreground transition-transform", open && "rotate-180")} />
+      </button>
+      {open && (
+        <p className="border-t border-border p-4 text-xs text-muted-foreground">
+          Coming later: a USD → PHP converter (other pairs selectable), live rate with provider and last-updated time, and
+          historical rate charts. Rates shown there will be indicative only; payouts and past transactions will keep the
+          exact rate they were recorded at.
+        </p>
+      )}
     </div>
   );
 }
@@ -519,7 +580,7 @@ export function Analytics() {
   const [metric, setMetric] = useState<MetricKey>("usd");
   const [selected, setSelected] = useState<string[] | null>(null); // null = "not touched yet" -> default selection
 
-  const selectedIds = selected ?? platforms.filter((p) => p.status !== "inactive").map((p) => p.id);
+  const selectedIds = selected ?? platforms.filter((p) => p.status === "active").map((p) => p.id);
 
   const { start, end } = useMemo(() => {
     switch (preset) {
@@ -549,9 +610,9 @@ export function Analytics() {
     [platforms, rows, start, end],
   );
 
-  const bestId = useMemo(() => bestPerformingPlatform(statsByPlatform), [statsByPlatform]);
-  const improvingId = useMemo(() => strongestImprovement(movementByPlatform), [movementByPlatform]);
-  const decliningId = useMemo(() => biggestDecline(movementByPlatform), [movementByPlatform]);
+  const bestId = useMemo(() => bestPerformingPlatform(statsByPlatform.filter((x) => selectedIds.includes(x.platformId))), [statsByPlatform, selectedIds]);
+  const improvingId = useMemo(() => strongestImprovement(movementByPlatform.filter((x) => selectedIds.includes(x.platformId))), [movementByPlatform, selectedIds]);
+  const decliningId = useMemo(() => biggestDecline(movementByPlatform.filter((x) => selectedIds.includes(x.platformId))), [movementByPlatform, selectedIds]);
 
   const platformName = (id: string | null) =>
     id
@@ -563,19 +624,9 @@ export function Analytics() {
   const combined = useMemo(() => {
     const inSel = statsByPlatform.filter((s) => selectedIds.includes(s.platformId));
     const totalUsd = inSel.reduce((s, x) => s + x.totalUsd, 0);
-    const tokenStats = inSel.filter((x) => x.totalTokens !== null);
-    const totalTokens =
-      tokenStats.length > 0 ? tokenStats.reduce((s, x) => s + (x.totalTokens ?? 0), 0) : null;
     const totalHours = inSel.reduce((s, x) => s + x.totalHours, 0);
     const avgUsdPerHour = totalHours > 0 ? totalUsd / totalHours : null;
-    const avgTokensPerHour =
-      totalHours > 0 && totalTokens !== null ? totalTokens / totalHours : null;
-    const followerStats = inSel.filter((x) => x.followerChange !== null);
-    const followerChange =
-      followerStats.length > 0
-        ? followerStats.reduce((s, x) => s + (x.followerChange ?? 0), 0)
-        : null;
-    return { totalUsd, totalTokens, totalHours, avgUsdPerHour, avgTokensPerHour, followerChange };
+    return { totalUsd, totalHours, avgUsdPerHour };
   }, [statsByPlatform, selectedIds]);
 
   const { points: seriesPoints, granularity } = useMemo(
@@ -617,7 +668,7 @@ export function Analytics() {
   // by simple addition (USD, tokens, hours, follower change) — a per-hour
   // rate can't be summed across platforms that way.
   const isCumulativeMetric =
-    metric === "usd" || metric === "tokens" || metric === "hours" || metric === "followers";
+    metric === "usd" || metric === "tokens" || metric === "hours";
 
   const TREND_WINDOW = 7;
 
@@ -654,7 +705,7 @@ export function Analytics() {
 
   const togglePlatform = (id: string) => {
     setSelected((cur) => {
-      const base = cur ?? platforms.filter((p) => p.status !== "inactive").map((p) => p.id);
+      const base = cur ?? platforms.filter((p) => p.status === "active").map((p) => p.id);
       return base.includes(id) ? base.filter((x) => x !== id) : [...base, id];
     });
   };
@@ -755,32 +806,19 @@ export function Analytics() {
         })}
       </div>
 
-      <div className="grid grid-cols-2 gap-2 sm:grid-cols-3 lg:grid-cols-6">
+      <div className="grid grid-cols-2 gap-2 sm:grid-cols-3">
         <SummaryCard label="Total USD" value={fmtUsd(combined.totalUsd)} />
-        <SummaryCard
-          label="Total tokens"
-          value={combined.totalTokens !== null ? fmtNum(combined.totalTokens) : "—"}
-        />
         <SummaryCard label="Hours streamed" value={fmtHours(combined.totalHours * 60)} />
         <SummaryCard
           label="Avg USD / hr"
           value={combined.avgUsdPerHour !== null ? fmtUsd(combined.avgUsdPerHour) : "—"}
         />
-        <SummaryCard
-          label="Avg tokens / hr"
-          value={
-            combined.avgTokensPerHour !== null ? fmtNum(Math.round(combined.avgTokensPerHour)) : "—"
-          }
-        />
-        <SummaryCard
-          label="Follower movement"
-          value={
-            combined.followerChange !== null
-              ? `${combined.followerChange > 0 ? "+" : ""}${fmtNum(combined.followerChange)}`
-              : "—"
-          }
-        />
       </div>
+
+      <FollowerMovement
+        stats={statsByPlatform.filter((x) => selectedIds.includes(x.platformId))}
+        labels={labelsFrom(platforms)}
+      />
 
       <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
         <InsightCard
@@ -894,7 +932,7 @@ export function Analytics() {
         {!isCumulativeMetric ? (
           <p className="py-16 text-center text-xs text-muted-foreground">
             A per-hour rate can't be combined across multiple platforms by simple addition —
-            switch the metric above to USD, Tokens, Hours, or Followers to see the growth trend
+            switch the metric above to USD, Tokens or Hours to see the growth trend
             across your whole lineup.
           </p>
         ) : cumulativeData.length === 0 || selectedIds.length === 0 ? (
@@ -927,6 +965,19 @@ export function Analytics() {
         )}
       </div>
 
+      <WeeklyEarnings rows={rows} selectedIds={selectedIds} />
+
+      <PlatformEarnings
+        rows={rows}
+        selectedIds={selectedIds}
+        start={start}
+        end={end}
+        platformLabels={labelsFrom(platforms)}
+        colorFor={(id) => chartConfig[id]?.color ?? "#94a3b8"}
+      />
+
+      <ForexSection />
+
       <WeekdayEarnings
         rows={rows}
         selectedIds={selectedIds}
@@ -953,12 +1004,11 @@ export function Analytics() {
               <th className="px-3 py-2 font-medium">Tokens</th>
               <th className="px-3 py-2 font-medium">Hours</th>
               <th className="px-3 py-2 font-medium">USD / hr</th>
-              <th className="px-3 py-2 font-medium">Tokens / hr</th>
               <th className="px-3 py-2 font-medium">Followers</th>
             </tr>
           </thead>
           <tbody>
-            {platforms.map((p) => {
+            {platforms.filter((p) => selectedIds.includes(p.id)).map((p) => {
               const stats = statsByPlatform.find((s) => s.platformId === p.id);
               const move = movementByPlatform.find((m) => m.platformId === p.id);
               if (!stats || !move) return null;
@@ -972,7 +1022,7 @@ export function Analytics() {
                         <span className="ml-1.5 text-[9px] uppercase text-muted-foreground">inactive</span>
                       )}
                     </td>
-                    <td colSpan={7} className="px-3 py-2 text-muted-foreground">
+                    <td colSpan={6} className="px-3 py-2 text-muted-foreground">
                       No data in this range
                     </td>
                   </tr>
@@ -1001,14 +1051,6 @@ export function Analytics() {
                       {stats.avgUsdPerHour !== null ? fmtUsd(stats.avgUsdPerHour) : "—"}
                     </div>
                     <TrendBadge movement={move.usdPerHour} />
-                  </td>
-                  <td className="px-3 py-2">
-                    <div className="numeric">
-                      {stats.avgTokensPerHour !== null
-                        ? fmtNum(Math.round(stats.avgTokensPerHour))
-                        : "—"}
-                    </div>
-                    <TrendBadge movement={move.tokensPerHour} />
                   </td>
                   <td className="px-3 py-2">
                     <div className="numeric">
