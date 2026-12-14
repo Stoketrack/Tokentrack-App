@@ -80,6 +80,7 @@ export const Route = createRootRouteWithContext<{ queryClient: QueryClient }>()(
       { title: "TokenTrack by MAD" },
       { name: "description", content: "Platform performance monitoring and reconciliation console." },
       { name: "author", content: "MAD" },
+      { name: "theme-color", content: "#070707" },
       { property: "og:title", content: "TokenTrack by MAD" },
       { property: "og:description", content: "Platform performance monitoring and reconciliation console." },
       { property: "og:type", content: "website" },
@@ -97,6 +98,9 @@ export const Route = createRootRouteWithContext<{ queryClient: QueryClient }>()(
         href: appCss,
       },
       { rel: "icon", href: "/favicon.ico", type: "image/x-icon" },
+      { rel: "icon", href: "/icons/icon-192.png", type: "image/png", sizes: "192x192" },
+      { rel: "apple-touch-icon", href: "/icons/apple-touch-icon.png" },
+      { rel: "manifest", href: "/manifest.webmanifest" },
     ],
   }),
 

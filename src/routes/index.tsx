@@ -1,6 +1,18 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { createFileRoute } from "@tanstack/react-router";
-import { ChevronLeft, ChevronRight, LayoutGrid, RotateCcw } from "lucide-react";
+import {
+  BarChart3,
+  ChevronLeft,
+  ChevronRight,
+  DatabaseBackup,
+  LayoutDashboard,
+  LayoutGrid,
+  Menu,
+  RotateCcw,
+  Scale,
+  Settings as SettingsIcon,
+  Wallet,
+} from "lucide-react";
 import { PlatformPanel, PANEL_WIDTH } from "@/components/tokentrack/PlatformPanel";
 import { AddRowDialog } from "@/components/tokentrack/AddRowDialog";
 import { PlatformDetail } from "@/components/tokentrack/PlatformDetail";
@@ -13,7 +25,8 @@ import { Payouts } from "@/components/tokentrack/Payouts";
 import { Login } from "@/components/tokentrack/Login";
 import { AccountMenu } from "@/components/tokentrack/AccountMenu";
 import { AuthProvider, useAuth } from "@/lib/tokentrack/auth";
-import { TokenTrackProvider, todayISO, useTokenTrack } from "@/lib/tokentrack/store";
+import { SideNav, type SideNavItem } from "@/components/tokentrack/SideNav";
+import { TokenTrackProvider, fmtPhp, fmtUsd, todayISO, useTokenTrack } from "@/lib/tokentrack/store";
 
 export const Route = createFileRoute("/")({
   head: () => ({
@@ -61,6 +74,56 @@ function AuthGate() {
 
 const NAV = ["Dashboard", "Analytics", "Reconciliation", "Payouts", "Backups", "Settings"];
 
+// Pages shown in the sidebar. A new page = one entry here + rendering it below.
+const SIDE_NAV: SideNavItem[] = [
+  { key: "Dashboard", label: "Dashboard", icon: LayoutDashboard },
+  { key: "Analytics", label: "Analytics", icon: BarChart3 },
+  { key: "Reconciliation", label: "Reconciliation", icon: Scale },
+  { key: "Payouts", label: "Payouts", icon: Wallet },
+  { key: "Backups", label: "Backups", icon: DatabaseBackup },
+  { key: "Settings", label: "Settings", icon: SettingsIcon },
+];
+
+/**
+ * The slim strip under the header: the menu button (phones and tablets, where the tab bar is
+ * hidden) and TOTAL OUTSTANDING EARNINGS — opening balances + recorded earnings − recorded
+ * payouts, across all platforms, i.e. money still waiting on the platforms. Each platform's
+ * figure is the very one its card shows (currentTotalFor) taken to the cent, so this always
+ * equals the cards added together.
+ */
+function OutstandingStrip({ title, onMenu }: { title: string; onMenu: () => void }) {
+  const { ready, platforms, currentTotalFor, usdPhpRate } = useTokenTrack();
+  const cents = (n: number) => Math.round(n * 100) / 100;
+  const total = cents(platforms.reduce((sum, p) => sum + cents(currentTotalFor(p.id)), 0));
+  return (
+    <div className="flex h-11 shrink-0 items-center justify-between gap-3 border-b border-border px-4">
+      <div className="flex min-w-0 items-center gap-2 lg:hidden">
+        <button
+          type="button"
+          aria-label="Open menu"
+          onClick={onMenu}
+          className="grid size-8 shrink-0 place-items-center rounded text-muted-foreground transition-colors hover:text-foreground"
+        >
+          <Menu className="size-5" />
+        </button>
+        <span className="truncate text-xs font-semibold">{title}</span>
+      </div>
+      <div
+        className="ml-auto shrink-0 text-right leading-none"
+        title="Total outstanding earnings: opening balances plus recorded earnings, minus payouts recorded, across all platforms. Money still waiting on the platforms, not cash received."
+      >
+        <p className="text-[9px] font-semibold uppercase tracking-wider text-muted-foreground">
+          Total outstanding earnings
+        </p>
+        <p className="mt-1 flex items-baseline justify-end gap-2">
+          <span className="numeric text-base font-semibold">{ready ? fmtUsd(total) : "—"}</span>
+          <span className="numeric text-xs font-semibold text-token">{ready ? fmtPhp(total * usdPhpRate) : ""}</span>
+        </p>
+      </div>
+    </div>
+  );
+}
+
 function shiftDate(date: string, days: number) {
   const d = new Date(`${date}T00:00:00`);
   d.setDate(d.getDate() + days);
@@ -83,6 +146,7 @@ function Dashboard() {
     backgroundImageUrl,
   } = useTokenTrack();
   const [view, setView] = useState<string>("Dashboard");
+  const [navOpen, setNavOpen] = useState(false);
   const [addFor, setAddFor] = useState<string | null>(null);
   const [payoutFor, setPayoutFor] = useState<string | null>(null);
   const [detailFor, setDetailFor] = useState<string | null>(null);
@@ -204,6 +268,17 @@ function Dashboard() {
         </div>
       </nav>
 
+      <OutstandingStrip title={view} onMenu={() => setNavOpen(true)} />
+
+      <div className="flex min-h-0 flex-1">
+        <SideNav
+          items={SIDE_NAV}
+          active={view}
+          onSelect={setView}
+          drawerOpen={navOpen}
+          onDrawerClose={() => setNavOpen(false)}
+        />
+        <div className="flex min-h-0 min-w-0 flex-1 flex-col">
       {view === "Settings" && (
         <div className="min-h-0 flex-1 overflow-auto">
           <PlatformSettings />
@@ -284,6 +359,8 @@ function Dashboard() {
         {detailPlatform && (
           <PlatformDetail platform={detailPlatform} onClose={() => setDetailFor(null)} />
         )}
+      </div>
+        </div>
       </div>
 
       <footer className="flex h-11 shrink-0 items-center gap-3 overflow-x-auto border-t border-border bg-console px-4">
