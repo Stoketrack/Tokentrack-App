@@ -12,11 +12,10 @@ import { TrendBadge } from "@/components/tokentrack/TrendBadge";
 import { cn } from "@/lib/utils";
 import { PerformanceAnalytics } from "@/components/tokentrack/PerformanceAnalytics";
 import { PlatformEarnings, WeeklyEarnings } from "@/components/tokentrack/EarningsGraphs";
+import { ForexConverter } from "@/components/tokentrack/ForexConverter";
 import { DayDetail } from "@/components/tokentrack/DayDetail";
 import type { EntryRow } from "@/lib/tokentrack/types";
 import {
-  bestPerformingPlatform,
-  biggestDecline,
   buildTimeSeries,
   computePlatformMovement,
   computePlatformStats,
@@ -31,7 +30,9 @@ import {
   popupTotal,
   earliestDate,
   METRIC_LABELS,
-  strongestImprovement,
+  platformHighlights,
+  previousPeriod,
+  type PlatformHighlight,
   type MetricKey,
   type WeekdayStat,
 } from "@/lib/tokentrack/analytics";
@@ -156,9 +157,9 @@ function FollowerMovement({
   );
 }
 
-/** Reserved home for the future currency converter. Deliberately empty of fake controls until it is built. */
+/** The currency converter's home on the Analytics page: a collapsible section, open by default. */
 function ForexSection() {
-  const [open, setOpen] = useState(false);
+  const [open, setOpen] = useState(true);
   return (
     <div className="rounded-lg border border-border bg-panel">
       <button
@@ -171,11 +172,9 @@ function ForexSection() {
         <ChevronDown className={cn("size-4 shrink-0 text-muted-foreground transition-transform", open && "rotate-180")} />
       </button>
       {open && (
-        <p className="border-t border-border p-4 text-xs text-muted-foreground">
-          Coming later: a USD → PHP converter (other pairs selectable), live rate with provider and last-updated time, and
-          historical rate charts. Rates shown there will be indicative only; payouts and past transactions will keep the
-          exact rate they were recorded at.
-        </p>
+        <div className="border-t border-border p-4">
+          <ForexConverter />
+        </div>
       )}
     </div>
   );
@@ -610,10 +609,22 @@ export function Analytics() {
     [platforms, rows, start, end],
   );
 
-  const bestId = useMemo(() => bestPerformingPlatform(statsByPlatform.filter((x) => selectedIds.includes(x.platformId))), [statsByPlatform, selectedIds]);
-  const improvingId = useMemo(() => strongestImprovement(movementByPlatform.filter((x) => selectedIds.includes(x.platformId))), [movementByPlatform, selectedIds]);
-  const decliningId = useMemo(() => biggestDecline(movementByPlatform.filter((x) => selectedIds.includes(x.platformId))), [movementByPlatform, selectedIds]);
-
+  // Opening balances and catch-up corrections are not earnings, so the highlights ignore any entry
+  // marked as a balance adjustment (they stay in the table and in every financial total).
+  const highlights = useMemo(() => {
+    const earningRows = rows.filter((r) => !r.isAdjustment);
+    const shown = platforms.filter((p) => selectedIds.includes(p.id));
+    return platformHighlights(
+      shown.map((p) => computePlatformStats(earningRows, p.id, start, end)),
+      shown.map((p) => computePlatformMovement(earningRows, p.id, start, end)),
+    );
+  }, [rows, platforms, selectedIds, start, end]);
+  // yyyy-mm-dd strings parse as UTC midnight, so this is an exact whole-day count.
+  const periodDays = Math.round((Date.parse(end) - Date.parse(start)) / 86_400_000) + 1;
+  const prevRange = previousPeriod(start, end);
+  const bestId = highlights.best?.platformId ?? null;
+  const improvingId = highlights.improvement?.platformId ?? null;
+  const decliningId = highlights.decline?.platformId ?? null;
   const platformName = (id: string | null) =>
     id
       ? (platforms.find((p) => p.id === id)?.displayName ??
@@ -825,18 +836,25 @@ export function Analytics() {
           icon={<TrendingUp className="size-3.5" />}
           label="Best performing"
           value={platformName(bestId)}
+          detail={highlights.best ? `${fmtUsd(highlights.best.usd)} earned this period` : undefined}
         />
         <InsightCard
           icon={<ArrowUp className="size-3.5 text-emerald-400" />}
           label="Strongest improvement"
           value={platformName(improvingId)}
+          detail={changeDetail(highlights.improvement)}
         />
         <InsightCard
           icon={<ArrowDown className="size-3.5 text-destructive" />}
           label="Biggest decline"
           value={platformName(decliningId)}
+          detail={changeDetail(highlights.decline)}
         />
       </div>
+      <p className="-mt-1 text-[10px] text-muted-foreground">
+        Compared with the previous {periodDays} days ({prevRange.start} → {prevRange.end}) · ranked by dollars earned ·
+        changes under $1 and balance adjustments are ignored
+      </p>
 
       <div className="rounded-lg border border-border bg-panel p-4">
         <div className="mb-2 flex items-center justify-between">
@@ -1083,14 +1101,28 @@ function SummaryCard({ label, value }: { label: string; value: string }) {
   );
 }
 
+const signedUsd = (n: number) => `${n >= 0 ? "+" : "−"}${fmtUsd(Math.abs(n))}`;
+
+/** "+$62.40 (+18%) vs previous period" — the same dollars and percentages the platform table shows. */
+const changeDetail = (h: PlatformHighlight | null): string | undefined => {
+  if (!h || h.changeUsd === undefined) return undefined;
+  const pct =
+    h.pctChange === null || h.pctChange === undefined
+      ? "new — nothing in the previous period"
+      : `${h.pctChange > 0 ? "+" : h.pctChange < 0 ? "−" : ""}${Math.abs(h.pctChange)}%`;
+  return `${signedUsd(h.changeUsd)} (${pct}) vs previous period`;
+};
+
 function InsightCard({
   icon,
   label,
   value,
+  detail,
 }: {
   icon: React.ReactNode;
   label: string;
   value: string;
+  detail?: string | undefined;
 }) {
   return (
     <div className="flex items-center gap-3 rounded-lg border border-border bg-panel px-3 py-2.5">
@@ -1098,6 +1130,7 @@ function InsightCard({
       <div>
         <p className="label-micro">{label}</p>
         <p className="text-sm font-semibold">{value === "—" ? "Not enough data yet" : value}</p>
+        {detail && value !== "—" && <p className="numeric text-[11px] text-muted-foreground">{detail}</p>}
       </div>
     </div>
   );

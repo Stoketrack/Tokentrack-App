@@ -184,23 +184,67 @@ export function bestPerformingPlatform(stats: PlatformPeriodStats[]): string | n
 }
 
 /** Largest positive USD % change vs. the prior period. Requires real data on both sides. */
+/**
+ * Smallest dollar change worth calling an improvement or a decline. Anything
+ * smaller is day-to-day noise and is not flagged either way.
+ */
+export const HIGHLIGHT_MIN_CHANGE_USD = 1;
+
+/** A platform picked out on the Analytics page, together with the figures that justify the pick. */
+export interface PlatformHighlight {
+  platformId: string;
+  /** USD earned in the selected period. */
+  usd: number;
+  /** USD earned in the previous period of equal length (improvement / decline only). */
+  previousUsd?: number;
+  /** usd − previousUsd, in dollars (improvement / decline only). */
+  changeUsd?: number;
+  /** Percentage change; null when the previous period was $0, i.e. the platform is new. */
+  pctChange?: number | null;
+}
+
+/**
+ * The three Analytics highlights, all measured the same way — USD earned in the
+ * selected period against the previous period of the same length:
+ *
+ *  - best: the platform that earned the most this period;
+ *  - improvement: the platform whose earnings rose the most in DOLLARS;
+ *  - decline: the platform whose earnings fell the most in DOLLARS.
+ *
+ * Ranking improvement and decline in dollars (not percent) means a tiny platform
+ * can't win on a few dollars' swing, and the two can never contradict each other
+ * or the table. A platform that earned last period and nothing this period counts
+ * as a decline of everything it earned; a platform with nothing last period counts
+ * as an improvement of everything it earned.
+ */
+export function platformHighlights(
+  stats: PlatformPeriodStats[],
+  movements: PlatformMovement[],
+): { best: PlatformHighlight | null; improvement: PlatformHighlight | null; decline: PlatformHighlight | null } {
+  const earning = stats.filter((s) => s.sessionCount > 0 && s.totalUsd > 0);
+  const top = earning.length > 0 ? earning.reduce((b, s) => (s.totalUsd > b.totalUsd ? s : b)) : null;
+
+  const changes: Required<PlatformHighlight>[] = movements.map((m) => {
+    const usd = m.usd.current ?? 0;
+    const previousUsd = m.usd.previous ?? 0;
+    return { platformId: m.platformId, usd, previousUsd, changeUsd: round2(usd - previousUsd), pctChange: m.usd.pctChange };
+  });
+  let improvement: PlatformHighlight | null = null;
+  let decline: PlatformHighlight | null = null;
+  for (const c of changes) {
+    if (c.changeUsd >= HIGHLIGHT_MIN_CHANGE_USD && (!improvement || c.changeUsd > (improvement.changeUsd ?? 0))) improvement = c;
+    if (c.changeUsd <= -HIGHLIGHT_MIN_CHANGE_USD && (!decline || c.changeUsd < (decline.changeUsd ?? 0))) decline = c;
+  }
+  return { best: top ? { platformId: top.platformId, usd: top.totalUsd } : null, improvement, decline };
+}
+
 export function strongestImprovement(movements: PlatformMovement[]): string | null {
-  const withData = movements.filter((m) => m.hasEnoughData && m.usd.pctChange !== null);
-  if (withData.length === 0) return null;
-  const best = withData.reduce((b, m) =>
-    (m.usd.pctChange ?? -Infinity) > (b.usd.pctChange ?? -Infinity) ? m : b,
-  );
-  return best.usd.pctChange !== null && best.usd.pctChange > 0 ? best.platformId : null;
+  return platformHighlights([], movements).improvement?.platformId ?? null;
 }
 
 /** Largest negative USD % change vs. the prior period. Requires real data on both sides. */
 export function biggestDecline(movements: PlatformMovement[]): string | null {
-  const withData = movements.filter((m) => m.hasEnoughData && m.usd.pctChange !== null);
-  if (withData.length === 0) return null;
-  const worst = withData.reduce((w, m) =>
-    (m.usd.pctChange ?? Infinity) < (w.usd.pctChange ?? Infinity) ? m : w,
-  );
-  return worst.usd.pctChange !== null && worst.usd.pctChange < 0 ? worst.platformId : null;
+  return platformHighlights([], movements).decline?.platformId ?? null;
 }
 
 // ── Time-series bucketing for the historical chart ───────────────────────

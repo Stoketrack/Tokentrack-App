@@ -61,3 +61,43 @@ export function useRecentValues(namespace: string, platformId: string) {
 
   return { values, push, reload };
 }
+
+/** One shared history for every platform card — start and end times are habits of the person, not of a platform. */
+export const ALL_PLATFORMS = "all";
+
+const timeKey = (v: string) => v.replace(/\D/g, "");
+
+/**
+ * Merges several "most recent first" lists of times into one: duplicates removed (so "20:00" and
+ * "2000" count as the same time), first list wins on order, capped at MAX_RECENTS. A time with exactly
+ * four digits comes back as plain HHMM, the format the Add Row fields use.
+ */
+export function mergeRecentTimes(...lists: string[][]): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const list of lists) {
+    for (const raw of list) {
+      const key = timeKey(raw);
+      if (!key || seen.has(key)) continue;
+      seen.add(key);
+      out.push(key.length === 4 ? key : raw.trim());
+      if (out.length === MAX_RECENTS) return out;
+    }
+  }
+  return out;
+}
+
+/**
+ * The most recent distinct start or end times among rows that are already saved, newest first.
+ * Read-only: it never writes anything, so the history works on any device or browser straight away
+ * and a new phone doesn't start with empty suggestions.
+ */
+export function recentTimesFromRows(
+  rows: ReadonlyArray<{ startTime?: string | null; endTime?: string | null; createdAt?: string | null; date?: string | null }>,
+  field: "startTime" | "endTime",
+): string[] {
+  const newestFirst = [...rows].sort(
+    (a, b) => (b.createdAt ?? "").localeCompare(a.createdAt ?? "") || (b.date ?? "").localeCompare(a.date ?? ""),
+  );
+  return mergeRecentTimes(newestFirst.map((r) => r[field] ?? "").filter(Boolean));
+}

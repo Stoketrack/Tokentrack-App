@@ -26,6 +26,7 @@ import { Login } from "@/components/tokentrack/Login";
 import { AccountMenu } from "@/components/tokentrack/AccountMenu";
 import { AuthProvider, useAuth } from "@/lib/tokentrack/auth";
 import { SideNav, type SideNavItem } from "@/components/tokentrack/SideNav";
+import { cn } from "@/lib/utils";
 import { TokenTrackProvider, fmtPhp, fmtUsd, todayISO, useTokenTrack } from "@/lib/tokentrack/store";
 
 export const Route = createFileRoute("/")({
@@ -72,7 +73,6 @@ function AuthGate() {
   );
 }
 
-const NAV = ["Dashboard", "Analytics", "Reconciliation", "Payouts", "Backups", "Settings"];
 
 // Pages shown in the sidebar. A new page = one entry here + rendering it below.
 const SIDE_NAV: SideNavItem[] = [
@@ -85,40 +85,54 @@ const SIDE_NAV: SideNavItem[] = [
 ];
 
 /**
- * The slim strip under the header: the menu button (phones and tablets, where the tab bar is
- * hidden) and TOTAL OUTSTANDING EARNINGS — opening balances + recorded earnings − recorded
- * payouts, across all platforms, i.e. money still waiting on the platforms. Each platform's
- * figure is the very one its card shows (currentTotalFor) taken to the cent, so this always
- * equals the cards added together.
+ * TOTAL OUTSTANDING EARNINGS: opening balances + recorded earnings − recorded payouts, across all
+ * platforms — money still waiting on the platforms, not cash received (anything already withdrawn
+ * or moved to Wise, Coins.ph, GCash or a bank has been deducted by its payout). Each platform's
+ * figure is the very one its card shows (currentTotalFor) taken to the cent, so this always equals
+ * the cards added together.
  */
-function OutstandingStrip({ title, onMenu }: { title: string; onMenu: () => void }) {
+function OutstandingFigure({ align }: { align: "center" | "right" }) {
   const { ready, platforms, currentTotalFor, usdPhpRate } = useTokenTrack();
   const cents = (n: number) => Math.round(n * 100) / 100;
   const total = cents(platforms.reduce((sum, p) => sum + cents(currentTotalFor(p.id)), 0));
   return (
-    <div className="flex h-11 shrink-0 items-center justify-between gap-3 border-b border-border px-4">
-      <div className="flex min-w-0 items-center gap-2 lg:hidden">
+    <div
+      className={cn("shrink-0 leading-none", align === "center" ? "text-center" : "text-right")}
+      title="Total outstanding earnings: opening balances plus recorded earnings, minus payouts recorded, across all platforms. Money still waiting on the platforms, not cash received."
+    >
+      <p className="text-[9px] font-semibold uppercase tracking-wider text-muted-foreground">
+        Total outstanding earnings
+      </p>
+      <p className={cn("mt-1 flex items-baseline gap-2", align === "center" ? "justify-center" : "justify-end")}>
+        <span className="numeric text-base font-semibold md:text-2xl">{ready ? fmtUsd(total) : "—"}</span>
+        <span className="numeric text-xs font-semibold text-token md:text-sm">
+          {ready ? fmtPhp(total * usdPhpRate) : ""}
+        </span>
+      </p>
+    </div>
+  );
+}
+
+/**
+ * The slim line under the header: the page title, the menu button (phones and tablets, where there is
+ * no sidebar rail) and — only on screens too narrow to fit it in the header — the outstanding figure.
+ */
+function PageStrip({ title, onMenu }: { title: string; onMenu: () => void }) {
+  return (
+    <div className="flex h-11 shrink-0 items-center justify-between gap-3 border-b border-border px-4 md:h-9">
+      <div className="flex min-w-0 items-center gap-2">
         <button
           type="button"
           aria-label="Open menu"
           onClick={onMenu}
-          className="grid size-8 shrink-0 place-items-center rounded text-muted-foreground transition-colors hover:text-foreground"
+          className="grid size-8 shrink-0 place-items-center rounded text-muted-foreground transition-colors hover:text-foreground lg:hidden"
         >
           <Menu className="size-5" />
         </button>
         <span className="truncate text-xs font-semibold">{title}</span>
       </div>
-      <div
-        className="ml-auto shrink-0 text-right leading-none"
-        title="Total outstanding earnings: opening balances plus recorded earnings, minus payouts recorded, across all platforms. Money still waiting on the platforms, not cash received."
-      >
-        <p className="text-[9px] font-semibold uppercase tracking-wider text-muted-foreground">
-          Total outstanding earnings
-        </p>
-        <p className="mt-1 flex items-baseline justify-end gap-2">
-          <span className="numeric text-base font-semibold">{ready ? fmtUsd(total) : "—"}</span>
-          <span className="numeric text-xs font-semibold text-token">{ready ? fmtPhp(total * usdPhpRate) : ""}</span>
-        </p>
+      <div className="md:hidden">
+        <OutstandingFigure align="right" />
       </div>
     </div>
   );
@@ -193,7 +207,7 @@ function Dashboard() {
 
   return (
     <div className="flex h-dvh flex-col overflow-hidden bg-console">
-      <nav className="flex h-14 shrink-0 items-center justify-between gap-4 border-b border-border px-4">
+      <nav className="flex h-14 shrink-0 items-center justify-between gap-4 border-b border-border px-4 md:grid md:grid-cols-[1fr_auto_1fr]">
         <div className="flex min-w-0 items-center gap-6">
           <div className="flex shrink-0 items-center gap-2">
             <div className="grid size-6 place-items-center rounded-sm bg-foreground">
@@ -203,33 +217,13 @@ function Dashboard() {
               TokenTrack <span className="font-medium text-muted-foreground">by MAD</span>
             </span>
           </div>
-          <div className="hidden items-center gap-1 rounded-md bg-panel p-1 lg:flex">
-            {NAV.map((item) => (
-              <button
-                key={item}
-                type="button"
-                onClick={() =>
-                  (item === "Dashboard" ||
-                    item === "Settings" ||
-                    item === "Backups" ||
-                    item === "Analytics" ||
-                    item === "Reconciliation" ||
-                    item === "Payouts") &&
-                  setView(item)
-                }
-                className={
-                  view === item
-                    ? "rounded bg-secondary px-3 py-1 text-xs font-medium text-foreground"
-                    : "rounded px-3 py-1 text-xs font-medium text-muted-foreground transition-colors hover:text-foreground"
-                }
-              >
-                {item}
-              </button>
-            ))}
-          </div>
         </div>
 
-        <div className="flex shrink-0 items-center gap-2">
+        <div className="hidden md:block">
+          <OutstandingFigure align="center" />
+        </div>
+
+        <div className="flex shrink-0 items-center gap-2 md:justify-self-end">
           <div className="flex items-center gap-1 rounded-md border border-border bg-panel px-1 py-1">
             <button
               type="button"
@@ -268,7 +262,7 @@ function Dashboard() {
         </div>
       </nav>
 
-      <OutstandingStrip title={view} onMenu={() => setNavOpen(true)} />
+      <PageStrip title={view} onMenu={() => setNavOpen(true)} />
 
       <div className="flex min-h-0 flex-1">
         <SideNav

@@ -12,7 +12,13 @@ import {
   todayISO,
   useTokenTrack,
 } from "@/lib/tokentrack/store";
-import { pushRecentValue, useRecentValues } from "@/lib/tokentrack/recentValues";
+import {
+  ALL_PLATFORMS,
+  mergeRecentTimes,
+  pushRecentValue,
+  recentTimesFromRows,
+  useRecentValues,
+} from "@/lib/tokentrack/recentValues";
 import type { Platform, ResetCount } from "@/lib/tokentrack/types";
 
 /** Which of the two editable "current platform total" fields was typed into last. */
@@ -25,7 +31,7 @@ interface Props {
 }
 
 export function AddRowDialog({ platform, date, onClose }: Props) {
-  const { addRow, lastEntryFor, currentTotalFor, currentTokensFor } = useTokenTrack();
+  const { addRow, lastEntryFor, currentTotalFor, currentTokensFor, rows } = useTokenTrack();
   const [rowDate, setRowDate] = useState(date);
   const [startTimeInput, setStartTimeInput] = useState("");
   const [endTimeInput, setEndTimeInput] = useState("");
@@ -66,8 +72,17 @@ export function AddRowDialog({ platform, date, onClose }: Props) {
   const [streamMasterProblem, setStreamMasterProblem] = useState(false);
   const [resetCount, setResetCount] = useState<ResetCount | null>(null);
 
-  const recentStartTimes = useRecentValues("startTime", platform.id);
-  const recentEndTimes = useRecentValues("endTime", platform.id);
+  // Times are shared by every platform card, and also drawn from rows already saved (read-only).
+  const recentStartTimes = useRecentValues("startTime", ALL_PLATFORMS);
+  const recentEndTimes = useRecentValues("endTime", ALL_PLATFORMS);
+  const startTimeChips = useMemo(
+    () => mergeRecentTimes(recentStartTimes.values, recentTimesFromRows(rows, "startTime")),
+    [recentStartTimes.values, rows],
+  );
+  const endTimeChips = useMemo(
+    () => mergeRecentTimes(recentEndTimes.values, recentTimesFromRows(rows, "endTime")),
+    [recentEndTimes.values, rows],
+  );
   const recentRoomCounts = useRecentValues("roomCount", platform.id);
 
   // Floating, draggable box position — same free-pixel drag mechanics as
@@ -292,8 +307,8 @@ export function AddRowDialog({ platform, date, onClose }: Props) {
     });
     // Only record values that actually validated — a mistyped or abandoned
     // field must never bump a garbage entry into the recent list.
-    if (startTime) pushRecentValue("startTime", platform.id, startTimeInput);
-    if (endTime) pushRecentValue("endTime", platform.id, endTimeInput);
+    if (startTime) pushRecentValue("startTime", ALL_PLATFORMS, startTimeInput);
+    if (endTime) pushRecentValue("endTime", ALL_PLATFORMS, endTimeInput);
     if (roomCount.trim() !== "" && Number.isFinite(Number(roomCount))) {
       pushRecentValue("roomCount", platform.id, roomCount.trim());
     }
@@ -412,9 +427,10 @@ export function AddRowDialog({ platform, date, onClose }: Props) {
               aria-label="Start time as 4-digit 24-hour HHMM, e.g. 0900 or 2200"
             />
             {startTime && <p className="mt-0.5 text-[9px] text-muted-foreground">{startTime}</p>}
-            {recentStartTimes.values.length > 0 && (
+            {startTimeChips.length > 0 && (
               <RecentChipsRow
-                values={recentStartTimes.values}
+                large
+                values={startTimeChips}
                 formatLabel={(v) => normalizeHHmm(v) || v}
                 onPick={(v) => setStartTimeInput(v)}
               />
@@ -438,9 +454,10 @@ export function AddRowDialog({ platform, date, onClose }: Props) {
               aria-label="End time as 4-digit 24-hour HHMM, e.g. 1300 or 2200"
             />
             {endTime && <p className="mt-0.5 text-[9px] text-muted-foreground">{endTime}</p>}
-            {recentEndTimes.values.length > 0 && (
+            {endTimeChips.length > 0 && (
               <RecentChipsRow
-                values={recentEndTimes.values}
+                large
+                values={endTimeChips}
                 formatLabel={(v) => normalizeHHmm(v) || v}
                 onPick={(v) => setEndTimeInput(v)}
               />
@@ -800,19 +817,26 @@ function RecentChipsRow({
   values,
   onPick,
   formatLabel,
+  large,
 }: {
   values: string[];
   onPick: (value: string) => void;
   formatLabel?: (value: string) => string;
+  /** Bigger, easier-to-tap chips with a "Recent" label — used for the start and end times. */
+  large?: boolean;
 }) {
   return (
-    <div className="mt-1 flex flex-wrap gap-1">
+    <div className="mt-1 flex flex-wrap items-center gap-1">
+      {large && <span className="text-[10px] text-muted-foreground">Recent</span>}
       {values.map((v) => (
         <button
           key={v}
           type="button"
           onClick={() => onPick(v)}
-          className="rounded border border-border bg-console px-1.5 py-0.5 text-[9px] font-medium text-muted-foreground hover:border-ring hover:text-foreground"
+          className={cn(
+            "rounded border border-border bg-console font-medium text-muted-foreground hover:border-ring hover:text-foreground",
+            large ? "px-2 py-1 text-xs" : "px-1.5 py-0.5 text-[9px]",
+          )}
         >
           {formatLabel ? formatLabel(v) : v}
         </button>
